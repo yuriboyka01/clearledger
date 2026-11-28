@@ -6,4 +6,6 @@
 __pycache__/
 .pytest_cache/
 traces/
+data/
+outputs/
 KILL.lock
