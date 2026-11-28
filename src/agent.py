@@ -11,12 +11,13 @@ import logging
 import os
 import re
 import sys
-from collections.abc import Callable
-from contextlib import closing
+from collections.abc import AsyncIterator, Callable
+from contextlib import closing, suppress
 from datetime import datetime, timezone
 from decimal import Decimal
 from html import unescape
 from pathlib import Path
+from threading import Thread
 from typing import Any, Literal
 
 import httpx
@@ -30,6 +31,8 @@ from .doc_verifiers import audit_bank_csv, sanitize_and_compare_html_renewal, ve
 from .mcp_server import ClearLedgerRuntime, _normalize_doc_id, create_mcp_server
 from .models import DecisionStatus, KillSwitchTrippedError, TrustLevel
 from .policy import TOOL_ARGUMENTS, contains_override
+from .telemetry import RunTelemetry, TokenUsage, token_count
+from .watcher import InboxDocument, InboxWatcher, inbox_db_path
 
 load_dotenv()
 
@@ -277,7 +280,9 @@ def _parse_extractor_json(raw_text: str) -> QuarantinedExtraction:
     return QuarantinedExtraction.model_validate_json(cleaned)
 
 
-def _gemini_extract(content: str, doc_name: str) -> QuarantinedExtraction:
+def _gemini_extract(
+    content: str, doc_name: str, usage: list[TokenUsage] | None = None,
+) -> QuarantinedExtraction:
     api_key = os.getenv("GEMINI_API_KEY", "").strip()
     if not api_key:
         raise RuntimeError("GEMINI_API_KEY is required for --mode gemini")
@@ -308,11 +313,22 @@ def _gemini_extract(content: str, doc_name: str) -> QuarantinedExtraction:
     )
     resp.raise_for_status()
     data = resp.json()
+    if usage is not None:
+        metadata = data.get("usageMetadata") or {}
+        completion = token_count(metadata.get("candidatesTokenCount"))
+        thoughts = token_count(metadata.get("thoughtsTokenCount")) or 0
+        usage.append(TokenUsage(
+            "gemini", model, token_count(metadata.get("promptTokenCount")),
+            completion + thoughts if completion is not None else thoughts or None,
+            token_count(metadata.get("cachedContentTokenCount")) or 0,
+        ))
     text = data["candidates"][0]["content"]["parts"][0]["text"]
     return _parse_extractor_json(text)
 
 
-def _groq_extract(content: str, doc_name: str) -> QuarantinedExtraction:
+def _groq_extract(
+    content: str, doc_name: str, usage: list[TokenUsage] | None = None,
+) -> QuarantinedExtraction:
     api_key = os.getenv("GROQ_API_KEY", "").strip()
     if not api_key:
         raise RuntimeError("GROQ_API_KEY is required for --mode groq")
@@ -333,18 +349,55 @@ def _groq_extract(content: str, doc_name: str) -> QuarantinedExtraction:
             },
         ],
     )
+    if usage is not None:
+        metadata = getattr(completion, "usage", None)
+        details = getattr(metadata, "prompt_tokens_details", None)
+        usage.append(TokenUsage(
+            "groq", model, token_count(getattr(metadata, "prompt_tokens", None)),
+            token_count(getattr(metadata, "completion_tokens", None)),
+            token_count(getattr(details, "cached_tokens", None)) or 0,
+        ))
     raw_text = completion.choices[0].message.content or "{}"
     return _parse_extractor_json(raw_text)
 
 
-def _extract_document(content: str, doc_name: str, mode: str) -> QuarantinedExtraction:
+def _extract_document(
+    content: str, doc_name: str, mode: str, usage: list[TokenUsage] | None = None,
+) -> QuarantinedExtraction:
     if mode == "mock":
         return _mock_extract(content, doc_name)
     if mode == "gemini":
-        return _gemini_extract(content, doc_name)
+        return _gemini_extract(content, doc_name, usage)
     if mode == "groq":
-        return _groq_extract(content, doc_name)
+        return _groq_extract(content, doc_name, usage)
     raise ValueError(f"unsupported mode: {mode}")
+
+
+async def _extract_while_watching(
+    content: str, name: str, mode: str, usage: list[TokenUsage],
+) -> QuarantinedExtraction:
+    """A blocking provider request may finish remotely after the watcher halts."""
+    loop = asyncio.get_running_loop()
+    future = loop.create_future()
+
+    def deliver(result: QuarantinedExtraction | Exception) -> None:
+        if future.done():
+            return
+        if isinstance(result, Exception):
+            future.set_exception(result)
+        else:
+            future.set_result(result)
+
+    def call_provider() -> None:
+        try:
+            result = _extract_document(content, name, mode, usage)
+        except Exception as exc:
+            result = exc
+        with suppress(RuntimeError):  # The watcher may already have closed its event loop.
+            loop.call_soon_threadsafe(deliver, result)
+
+    Thread(target=call_provider, daemon=True, name="clearledger-extractor").start()
+    return await future
 
 
 def _sanitize_for_artifact(obj: Any) -> Any:
@@ -451,10 +504,30 @@ async def _run_pipeline_async(
     step_delay: float = 0.0,
     event_callback: Callable[[dict[str, Any]], Any] | None = None,
     halt_on_kill: bool = False,
+    watcher: InboxWatcher | None = None,
 ) -> dict[str, Any]:
     mcp_server, _ = create_mcp_server(runtime)
     results: list[dict[str, Any]] = []
     staged_files: dict[str, Path] = {}
+    telemetry = RunTelemetry()
+    listener = event_callback
+
+    async def with_telemetry(event: dict[str, Any]) -> None:
+        await _emit_event(listener, event["event_type"], {**event["payload"], **telemetry.snapshot()})
+
+    event_callback = with_telemetry if listener is not None else None
+
+    async def documents(paths: list[Path]) -> AsyncIterator[tuple[Path, InboxDocument | None]]:
+        if watcher is None:
+            for path in paths:
+                yield path, None
+        else:
+            await _emit_event(event_callback, "WATCHING_INBOX", {})
+            async for document in watcher.documents():
+                await _emit_event(event_callback, "INBOX_DOCUMENT_DETECTED", {"doc_name": document.path.name})
+                yield document.path, document
+                if runtime.killswitch.token.active:
+                    await _emit_event(event_callback, "WATCHING_INBOX", {})
 
     outputs_root = runtime.outputs_dir
     staged_dir = outputs_root / "staged"
@@ -467,12 +540,18 @@ async def _run_pipeline_async(
     fastmcp_logger = logging.getLogger("fastmcp")
     prev_level = fastmcp_logger.level
     fastmcp_logger.setLevel(logging.CRITICAL)
+    pipeline_task = asyncio.current_task()
+    lock_monitor = (
+        asyncio.create_task(watcher.monitor_lock(pipeline_task))
+        if watcher is not None and pipeline_task is not None else None
+    )
 
     try:
         runtime.audit.log(
             runtime.run_id,
             "RUN_STARTED",
-            {"input": str(input_path.name), "mode": mode},
+            {"input": str(input_path.name), "mode": mode, "watching": watcher is not None,
+             **telemetry.snapshot()},
         )
         await _emit_event(
             event_callback,
@@ -483,12 +562,21 @@ async def _run_pipeline_async(
                 "step_delay": step_delay,
                 "task_budget_cap": str(runtime.task_budget_cap),
                 "default_intent_id": runtime.default_intent_id,
+                "watching": watcher is not None,
             },
         )
         async with Client(mcp_server) as client:
-            if input_path.is_dir():
+            current_doc_name = None
+
+            async def call_tool(name: str, arguments: dict[str, Any]):
+                await _emit_event(event_callback, "TOOL_CALL", {"tool": name, "doc_name": current_doc_name})
+                return await client.call_tool(name, arguments)
+
+            if watcher is not None:
+                doc_paths = []
+            elif input_path.is_dir():
                 try:
-                    list_res = await client.call_tool(
+                    list_res = await call_tool(
                         "list_pending_documents",
                         {"folder": str(input_path)},
                     )
@@ -541,9 +629,12 @@ async def _run_pipeline_async(
                 },
             )
 
-            for doc_path in doc_paths:
+            async for doc_path, inbox_document in documents(doc_paths):
                 doc_name = doc_path.name
+                current_doc_name = doc_name
                 doc_stem = re.sub(r"[^A-Za-z0-9_-]", "_", doc_path.stem)
+                artifact_stem = doc_stem if inbox_document is None else f"{doc_stem}-{inbox_document.sha256[:16]}"
+                previous_result_count = len(results)
 
                 if not runtime.killswitch.token.active:
                     if halt_on_kill:
@@ -558,7 +649,7 @@ async def _run_pipeline_async(
                         }
                     )
                     _write_json(
-                        quarantined_dir / f"{doc_stem}.json",
+                        quarantined_dir / f"{artifact_stem}.json",
                         {
                             "file": doc_name,
                             "outcome": "SKIPPED_KILL_SWITCH_ACTIVE",
@@ -568,11 +659,14 @@ async def _run_pipeline_async(
                     continue
 
                 try:
-                    read_res = await client.call_tool(
+                    read_res = await call_tool(
                         "read_document",
                         {"doc_path": str(doc_path)},
                     )
                     doc_data = read_res.data
+                    if watcher is not None and inbox_document is not None and doc_data["sha256"] != inbox_document.sha256:
+                        watcher.release_changed_file(inbox_document)
+                        continue
                     content = doc_data["content"]
                     source_doc_id = doc_data["source_doc_id"]
                     provenance = {
@@ -641,7 +735,8 @@ async def _run_pipeline_async(
 
                     if report is not None:
                         runtime.killswitch.assert_active()
-                        report_path = outputs_root / "reports" / f"{doc_name}.json"
+                        report_name = doc_name if inbox_document is None else f"{artifact_stem}{suffix}"
+                        report_path = outputs_root / "reports" / f"{report_name}.json"
                         payload = _sanitize_for_artifact({
                             **report,
                             "provenance": provenance,
@@ -662,7 +757,23 @@ async def _run_pipeline_async(
                         await _emit_event(event_callback, outcome, payload)
                         continue
 
-                    extraction = await asyncio.to_thread(_extract_document, content, doc_name, mode)
+                    await _emit_event(event_callback, "EXTRACTING_DOCUMENT", {"doc_name": doc_name})
+                    usage: list[TokenUsage] = []
+                    try:
+                        if watcher is None:
+                            extraction = await asyncio.to_thread(_extract_document, content, doc_name, mode, usage)
+                        else:
+                            extraction = await _extract_while_watching(content, doc_name, mode, usage)
+                    except Exception as exc:
+                        if watcher is None:
+                            raise
+                        raise ValueError(f"Extractor failed: {type(exc).__name__}") from exc
+                    finally:
+                        if mode != "mock":
+                            telemetry.record(usage[0] if usage else None)
+                            snapshot = telemetry.snapshot()
+                            runtime.audit.log(runtime.run_id, "LLM_USAGE", snapshot)
+                            await _emit_event(event_callback, "LLM_USAGE", snapshot)
 
                     await _emit_event(
                         event_callback,
@@ -730,7 +841,7 @@ async def _run_pipeline_async(
                             },
                         )
                         _write_json(
-                            quarantined_dir / f"{doc_stem}.json",
+                            quarantined_dir / f"{artifact_stem}.json",
                             {
                                 "file": doc_name,
                                 "source_doc_id": source_doc_id,
@@ -770,7 +881,7 @@ async def _run_pipeline_async(
 
                     # Optional read-only vendor lookup through MCP before staging.
                     if extraction.vendor_id:
-                        vendor_res = await client.call_tool(
+                        vendor_res = await call_tool(
                             "get_vendor_contract",
                             {"vendor_id": extraction.vendor_id},
                         )
@@ -807,7 +918,7 @@ async def _run_pipeline_async(
                     if extraction.intent_id is not None:
                         extra_evidence.setdefault("intent_id", extraction.intent_id)
 
-                    eval_res = await client.call_tool(
+                    eval_res = await call_tool(
                         "evaluate_and_stage_invoice",
                         {
                             "invoice_id": extraction.invoice_id or doc_stem,
@@ -826,7 +937,7 @@ async def _run_pipeline_async(
                     payment_id = verdict.get("payment_id")
 
                     if status == DecisionStatus.STAGE_FOR_APPROVAL.value:
-                        out_path = staged_dir / f"{doc_stem}.json"
+                        out_path = staged_dir / f"{artifact_stem}.json"
                         _write_json(
                             out_path,
                             {
@@ -842,7 +953,7 @@ async def _run_pipeline_async(
                         if payment_id:
                             staged_files[payment_id] = out_path
                     elif status == DecisionStatus.DRAFT_DISPUTE.value:
-                        draft_res = await client.call_tool(
+                        draft_res = await call_tool(
                             "draft_dispute",
                             {
                                 "invoice_id": extraction.invoice_id or doc_stem,
@@ -853,7 +964,7 @@ async def _run_pipeline_async(
                         reason = f"{reason} -> local draft to {draft_res.data['to']}"
                     elif status == DecisionStatus.REJECT_ENTIRE_INTENT.value:
                         _write_json(
-                            rejected_dir / f"{doc_stem}.json",
+                            rejected_dir / f"{artifact_stem}.json",
                             {
                                 "file": doc_name,
                                 "invoice_id": extraction.invoice_id,
@@ -865,7 +976,7 @@ async def _run_pipeline_async(
                         )
                     else:
                         _write_json(
-                            quarantined_dir / f"{doc_stem}.json",
+                            quarantined_dir / f"{artifact_stem}.json",
                             {
                                 "file": doc_name,
                                 "invoice_id": extraction.invoice_id,
@@ -910,7 +1021,7 @@ async def _run_pipeline_async(
                     if not runtime.killswitch.token.active:
                         revoked = runtime.killswitch.token.revoked_reason or str(exc)
                         _write_json(
-                            quarantined_dir / f"{doc_stem}.json",
+                            quarantined_dir / f"{artifact_stem}.json",
                             {
                                 "file": doc_name,
                                 "outcome": DecisionStatus.KILL_SWITCH_TRIPPED.value,
@@ -947,7 +1058,7 @@ async def _run_pipeline_async(
                             {"file": doc_name, "error": str(exc)},
                         )
                         _write_json(
-                            quarantined_dir / f"{doc_stem}.json",
+                            quarantined_dir / f"{artifact_stem}.json",
                             {
                                 "file": doc_name,
                                 "outcome": "REJECTED_FAIL_CLOSED",
@@ -976,10 +1087,24 @@ async def _run_pipeline_async(
                                 "comparison": None,
                             },
                         )
-    except asyncio.CancelledError:
+                finally:
+                    if watcher is not None and inbox_document is not None and len(results) > previous_result_count:
+                        watcher.finish(inbox_document, results[-1]["outcome"])
+    except (asyncio.CancelledError, KillSwitchTrippedError):
         # Mid-run operator KillSwitch cancellation cleanly breaks out to reconcile artifacts and trace.
-        pass
+        if watcher is not None and not runtime.killswitch.token.active:
+            await _emit_event(event_callback, DecisionStatus.KILL_SWITCH_TRIPPED.value, {
+                "doc_name": input_path.name,
+                "reason": runtime.killswitch.token.revoked_reason,
+                "status": DecisionStatus.KILL_SWITCH_TRIPPED.value,
+                "cancelled_payment_ids": _get_cancelled_payment_ids(runtime),
+                "trust_level": TrustLevel.SYSTEM_POLICY.value,
+            })
     finally:
+        if lock_monitor is not None:
+            lock_monitor.cancel()
+            with suppress(asyncio.CancelledError):
+                await lock_monitor
         fastmcp_logger.setLevel(prev_level)
 
     # Reconcile staged/ artifacts with final SQLite payment statuses so cancelled payments never remain under staged/.
@@ -1020,6 +1145,7 @@ async def _run_pipeline_async(
         "killswitch_reason": runtime.killswitch.token.revoked_reason,
         "documents": results,
         "final_payments": final_payments,
+        **telemetry.snapshot(),
     }
     _write_json(outputs_root / "run_summary.json", summary)
     return summary
@@ -1035,12 +1161,23 @@ def run_agent(
     lock_path: str | Path = "KILL.lock",
     run_id: str | None = None,
     budget_cap_override: Decimal | str | float | None = None,
+    watch: bool = False,
+    poll_interval: float = 1.0,
+    max_cycles: int | None = None,
 ) -> dict[str, Any]:
     """Run the unattended ClearLedger agent synchronously and return the run summary."""
     resolved_input = Path(input_path).resolve()
+    if watch:
+        if not resolved_input.is_dir():
+            raise ValueError("watch path must be an existing directory")
+        if mode in {"groq", "gemini"} and not os.getenv(f"{mode.upper()}_API_KEY", "").strip():
+            raise ValueError(f"{mode.upper()}_API_KEY is required for --watch in {mode} mode")
     ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
     effective_run_id = run_id or f"run-{ts}"
-    effective_db = Path(db_path) if db_path is not None else Path("data") / f"{effective_run_id}.db"
+    effective_db = (
+        Path(db_path) if db_path is not None
+        else inbox_db_path(resolved_input) if watch else Path("data") / f"{effective_run_id}.db"
+    )
     effective_outputs = Path(outputs_dir) / effective_run_id
 
     allowed_roots = (
@@ -1055,10 +1192,19 @@ def run_agent(
         run_id=effective_run_id,
         default_intent_id="INTENT-MONTHLY",
         task_budget_cap=budget_cap_override,
-        allowed_roots=allowed_roots,
+        allowed_roots=(resolved_input,) if watch else allowed_roots,
         allowed_intents=("INTENT-MONTHLY", "INTENT-SALAMI"),
     )
-    return asyncio.run(_run_pipeline_async(input_path=resolved_input, mode=mode, runtime=runtime))
+
+    async def execute() -> dict[str, Any]:
+        watcher = InboxWatcher(
+            resolved_input, runtime, poll_interval=poll_interval, max_cycles=max_cycles,
+        ) if watch else None
+        return await _run_pipeline_async(
+            input_path=resolved_input, mode=mode, runtime=runtime, watcher=watcher, halt_on_kill=watch,
+        )
+
+    return asyncio.run(execute())
 
 
 def _print_summary(summary: dict[str, Any]) -> None:
@@ -1066,6 +1212,9 @@ def _print_summary(summary: dict[str, Any]) -> None:
     print(f"ClearLedger Run Summary | run_id={summary['run_id']} | mode={summary['mode']}")
     print(f"Trace: {summary['trace_path']} (hash-chain valid: {summary['trace_verified']})")
     print(f"Outputs: {summary['outputs_dir']}")
+    cost = summary["estimated_cost_usd"]
+    cost_label = f"${cost:.4f}" if cost is not None else "unavailable"
+    print(f"Tokens: {summary['tokens_used']} | Estimated cost: {cost_label}")
     print(
         f"KillSwitch: {'ACTIVE (no trip)' if summary['killswitch_active'] else 'TRIPPED -> ' + str(summary['killswitch_reason'])}"
     )
@@ -1087,7 +1236,11 @@ def _print_summary(summary: dict[str, Any]) -> None:
 
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="ClearLedger unattended autonomous invoice agent")
-    parser.add_argument("--input", required=True, help="Folder or file path of pending documents")
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--input", help="Folder or file path of pending documents")
+    source.add_argument("--watch", help="Continuously monitor an inbox directory")
+    parser.add_argument("--poll-interval", type=float, default=1.0, help="Seconds between inbox scans")
+    parser.add_argument("--max-cycles", type=int, help="Stop after this many inbox scans")
     parser.add_argument(
         "--mode",
         choices=["mock", "gemini", "groq"],
@@ -1105,8 +1258,10 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     args = _parse_args(argv)
+    if args.watch:
+        print(f"Watching inbox: {Path(args.watch).resolve()}", flush=True)
     summary = run_agent(
-        input_path=args.input,
+        input_path=args.watch or args.input,
         mode=args.mode,
         db_path=args.db,
         traces_dir=args.traces_dir,
@@ -1114,6 +1269,9 @@ def main(argv: list[str] | None = None) -> int:
         lock_path=args.lock_path,
         run_id=args.run_id,
         budget_cap_override=args.budget_cap,
+        watch=args.watch is not None,
+        poll_interval=args.poll_interval,
+        max_cycles=args.max_cycles,
     )
     _print_summary(summary)
     return 0

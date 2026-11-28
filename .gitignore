@@ -8,3 +8,5 @@ __pycache__/
 data/
 outputs/
 KILL.lock
+/inbox/
+.clearledger-inbox.sqlite3*

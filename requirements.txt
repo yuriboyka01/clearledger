@@ -6,3 +6,4 @@ httpx
 groq
 pytest
 python-dotenv
+python-multipart
