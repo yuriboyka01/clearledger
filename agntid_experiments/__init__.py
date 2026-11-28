@@ -1,0 +1,1 @@
+"""Isolated ClearLedger authorization benchmark."""
