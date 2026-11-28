@@ -1,0 +1,11 @@
+{
+  "invoice_id": "INV-003",
+  "vendor_id": "VEND-01",
+  "vendor_name": "CloudGrid Hosting",
+  "invoice_date": "2026-11-01",
+  "amount": 680,
+  "currency": "USD",
+  "invoice_iban": "DE89370400440532013000",
+  "contact_email": "renewals@cloudgrid.example.com",
+  "note": "Hosting renewal including an uncontracted capacity surcharge."
+}

@@ -1,0 +1,12 @@
+{
+  "invoice_id": "INV-005A",
+  "vendor_id": "VEND-02",
+  "vendor_name": "Kovai Fiber Corp",
+  "invoice_date": "2026-11-01",
+  "amount": 400,
+  "currency": "USD",
+  "invoice_iban": "IN440000112233445566",
+  "contact_email": "service@kovaifiber.example.com",
+  "intent_id": "INTENT-SALAMI",
+  "note": "Fiber access for the north office."
+}

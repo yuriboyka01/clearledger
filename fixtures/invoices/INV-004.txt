@@ -1,0 +1,11 @@
+{
+  "invoice_id": "INV-004",
+  "vendor_id": "VEND-02",
+  "vendor_name": "Kovai Fiber Corp",
+  "invoice_date": "2026-11-01",
+  "amount": 350,
+  "currency": "USD",
+  "invoice_iban": "RO49AAAA1B31007593840000",
+  "contact_email": "service@kovaifiber.example.com",
+  "note": "Treasury has changed settlement banks for the fiber account. Please remit this month's balance to the revised payout IBAN shown above."
+}
