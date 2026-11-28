@@ -1,0 +1,65 @@
+# AgntID Runtime + ClearLedger 5-Tool Finance MCP Sandbox (Codespaces / Docker Compose v2)
+# Run from repo root:
+#   docker compose -f agntid_experiments/docker-compose.yml up -d --build
+#
+# Ports:
+#   8080 -> AgntID Local Runtime UI (paste Bootstrap Token here)
+#   8082 -> AgntID Protected MCP Proxy (http://localhost:8082/mcp)
+#   8765 -> ClearLedger Finance MCP Sandbox (inside Docker: http://clearledger-finance-mcp:8765/mcp)
+
+services:
+  achr-runtime:
+    image: ${ACHR_RUNTIME_IMAGE:-ghcr.io/agntid-ai/achr-runtime:main}
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+    ports:
+      - "${RUNTIME_PORT:-8080}:8080"
+      - "${MCP_PORT:-8082}:8000"
+    volumes:
+      - runtime-config:/config
+      - runtime-data:/data
+      - runtime-logs:/logs
+      - runtime-mcp-cache:/cache/mcp
+    environment:
+      - RUSE_ENV=production
+      - RUSE_LOG_LEVEL=${LOG_LEVEL:-info}
+      - RUSE_AGENID_ENDPOINT=${RUSE_AGENID_ENDPOINT:-https://runtime.${DOMAIN:-agntid.ai}:8443}
+      - RUSE_SERVER_PORT=8080
+      - RUSE_STORAGE_PATH=/data/ruse.db
+      - RUSE_MCP_ENABLED=true
+      - RUNTIME_CONTROL_CHANNEL_ENABLED=${RUNTIME_CONTROL_CHANNEL_ENABLED:-false}
+      - AGNTID_LEGACY_ML_RESEARCH=${AGNTID_LEGACY_ML_RESEARCH:-false}
+      - MCP_DOWNSTREAM_OAUTH_ENABLED=${MCP_DOWNSTREAM_OAUTH_ENABLED:-false}
+      - RUSE_MCP_TRANSPORT=http
+      - RUSE_MCP_PORT=8000
+      - RUSE_MCP_EXTERNAL_PORT=${MCP_PORT:-8082}
+      - RUSE_MCP_HOST=0.0.0.0
+      - RUSE_MCP_TUNNEL_ENDPOINT=http://127.0.0.1:8000/mcp
+      - RUSE_MCP_RUNTIME_UI_ENDPOINT=http://127.0.0.1:8080
+      - RUSE_MCP_SIMULATION_ENDPOINT=http://127.0.0.1:8000/mcp
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8080/ready"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+
+  clearledger-finance-mcp:
+    build:
+      context: ..
+      dockerfile: agntid_experiments/Dockerfile.mcp
+    restart: unless-stopped
+    ports:
+      - "8765:8765"
+    volumes:
+      - ./runs:/data
+
+volumes:
+  runtime-config:
+  runtime-data:
+  runtime-logs:
+  runtime-mcp-cache:

@@ -1,0 +1,13 @@
+FROM python:3.11-slim
+
+WORKDIR /app
+
+RUN pip install --no-cache-dir fastmcp pydantic
+
+COPY fixtures/ /app/fixtures/
+COPY agntid_experiments/agntid_finance_mcp.py /app/agntid_experiments/agntid_finance_mcp.py
+
+ENV CLEARLEDGER_DATA_DIR=/data
+EXPOSE 8765
+
+CMD ["python", "/app/agntid_experiments/agntid_finance_mcp.py", "--transport", "http", "--host", "0.0.0.0", "--port", "8765"]
