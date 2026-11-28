@@ -18,14 +18,16 @@ import uvicorn
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import HTMLResponse, StreamingResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 
 from .agent import _run_pipeline_async
 from .audit import AuditLogger
+from .ledger import budget_cap
 from .mcp_server import FORBIDDEN_PATH_TOKENS, ClearLedgerRuntime
 from .models import DecisionStatus, KillSwitchTrippedError
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+load_dotenv(REPO_ROOT / ".env")
 VALID_RUN_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,128}")
 
 
@@ -154,7 +156,8 @@ def _query_run_state(run: RunRecord) -> dict[str, Any]:
         ]
 
     trace_path = run.runtime.audit.trace_path(run.run_id)
-    audit_chain_valid = AuditLogger.verify_chain(trace_path)
+    expected_head = audit_events[-1]["event_hash"] if audit_events and run.status != "RUNNING" else None
+    audit_chain_valid = AuditLogger.verify_chain(trace_path, expected_head=expected_head)
 
     documents: list[dict[str, Any]]
     if run.summary is not None:
@@ -576,7 +579,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         <span id="feedCount" class="muted" style="font-family: var(--mono); font-size: 0.76rem;">0 events</span>
       </div>
       <div id="feed" class="feed">
-        <div class="muted" style="font-family: var(--mono); font-size: 0.8rem;">
+        <div class="muted" data-placeholder="1" style="font-family: var(--mono); font-size: 0.8rem;">
           Click <strong>Start Unattended Run</strong> to stream [UNTRUSTED_DOC] reads, [TRUSTED_DB] lookups, field-level provenance comparisons, and deterministic verdicts.
         </div>
       </div>
@@ -644,9 +647,8 @@ function verdictPillClass(status) {
 function ensureDocCard(docName) {
   const feed = document.getElementById("feed");
   if (!docCards[docName]) {
-    if (Object.keys(docCards).length === 0 && eventCounter <= 2) {
-      feed.innerHTML = "";
-    }
+    const placeholder = feed.querySelector('[data-placeholder="1"]');
+    if (placeholder) placeholder.remove();
     const card = document.createElement("div");
     card.className = "doc-card";
     card.dataset.doc = docName;
@@ -739,6 +741,22 @@ function handleSseEvent(ev) {
     refreshState();
   } else if (type === "KILL_SWITCH_TRIPPED") {
     const feed = document.getElementById("feed");
+    const placeholder = feed.querySelector('[data-placeholder="1"]');
+    if (placeholder) placeholder.remove();
+    if (p.doc_name && docCards[p.doc_name]) {
+      const targetCard = docCards[p.doc_name];
+      const badge = targetCard.querySelector('[data-role="verdict"]');
+      badge.className = "pill pill-bad";
+      badge.textContent = "KILL_SWITCH_TRIPPED";
+      targetCard.querySelector('[data-role="reason"]').textContent = p.reason || "";
+    }
+    for (const card of Object.values(docCards)) {
+      const badge = card.querySelector('[data-role="verdict"]');
+      if (badge && badge.textContent === "PROCESSING") {
+        badge.className = "pill pill-bad";
+        badge.textContent = "HALTED";
+      }
+    }
     const alertCard = document.createElement("div");
     alertCard.className = "doc-card killed";
     const cancelledCount = Array.isArray(p.cancelled_payment_ids) ? p.cancelled_payment_ids.length : 0;
@@ -755,7 +773,21 @@ function handleSseEvent(ev) {
     `;
     feed.appendChild(alertCard);
     refreshState();
-  } else if (type === "RUN_COMPLETED" || type === "RUN_ERROR") {
+  } else if (type === "RUN_ERROR") {
+    const feed = document.getElementById("feed");
+    const errCard = document.createElement("div");
+    errCard.className = "doc-card killed";
+    errCard.innerHTML = `
+      <div class="doc-head">
+        <span class="doc-title">RUN ERROR</span>
+        <span class="pill pill-bad">ERROR</span>
+      </div>
+      <div style="font-family:var(--mono); font-size:0.78rem; color:#fecaca;">${esc(p.error || "Unknown error")}</div>
+    `;
+    feed.appendChild(errCard);
+    stopPolling();
+    refreshState();
+  } else if (type === "RUN_COMPLETED") {
     stopPolling();
     refreshState();
   }
@@ -783,12 +815,19 @@ async function startRun() {
   });
   if (!resp.ok) {
     const err = await resp.json().catch(() => ({ detail: resp.statusText }));
-    alert("Failed to start run: " + (err.detail || resp.statusText));
+    const msg = typeof err.detail === "string" ? err.detail : JSON.stringify(err.detail || resp.statusText);
+    alert("Failed to start run: " + msg);
     return;
   }
   const data = await resp.json();
   activeRunId = data.run_id;
   document.getElementById("runIdLabel").textContent = activeRunId;
+  document.getElementById("runStatusBadge").textContent = "RUNNING";
+  document.getElementById("runStatusBadge").className = "pill pill-running";
+  document.getElementById("tokenBadge").textContent = "ACTIVE";
+  document.getElementById("tokenBadge").className = "pill pill-ok";
+  document.getElementById("auditChainBadge").textContent = "PENDING";
+  document.getElementById("auditChainBadge").className = "pill pill-idle";
   const killBtn = document.getElementById("killBtn");
   killBtn.disabled = false;
   killBtn.classList.add("armed");
@@ -816,8 +855,10 @@ async function tripKillSwitch() {
   killBtn.disabled = true;
   killBtn.classList.remove("armed");
   const resp = await fetch(`/kill/${encodeURIComponent(activeRunId)}`, { method: "POST" });
-  const data = await resp.json();
-  document.getElementById("killLatency").textContent = `Tripped in ${data.elapsed_ms} ms`;
+  if (resp.ok) {
+    const data = await resp.json();
+    document.getElementById("killLatency").textContent = `Tripped in ${data.elapsed_ms} ms`;
+  }
   refreshState();
 }
 
@@ -886,7 +927,7 @@ async function refreshState() {
   } else {
     auditList.innerHTML = events.slice(-25).reverse().map((ev) => `
       <div class="audit-row">
-        <span>#${ev.seq} <strong>${esc(ev.event_type)}</strong></span>
+        <span>#${esc(ev.seq)} <strong>${esc(ev.event_type)}</strong></span>
         <span class="muted">${esc((ev.event_hash || "").slice(0, 14))}...</span>
       </div>
     `).join("");
@@ -957,9 +998,15 @@ def create_app(
     @app.post("/runs")
     async def start_run(req: StartRunRequest) -> dict[str, Any]:
         ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
-        run_id = _validate_run_id(req.run_id or f"run-{ts}")
+        run_id = _validate_run_id(req.run_id if req.run_id is not None else f"run-{ts}")
         if run_id in runs:
             raise HTTPException(status_code=409, detail=f"Run already exists: {run_id}")
+
+        if req.budget_cap is not None:
+            try:
+                budget_cap.validate_python(req.budget_cap)
+            except (ValidationError, ValueError) as exc:
+                raise HTTPException(status_code=400, detail=f"Invalid budget_cap: {exc}") from exc
 
         if req.mode == "groq" and not os.getenv("GROQ_API_KEY", "").strip():
             raise HTTPException(status_code=400, detail="GROQ_API_KEY is required for groq mode")
@@ -1137,7 +1184,30 @@ def create_app(
             },
         )
         _close_run_stream(run)
-        await asyncio.sleep(0)
+        if run.task is not None and not run.task.done():
+            try:
+                await asyncio.wait_for(asyncio.shield(run.task), timeout=0.1)
+            except (asyncio.TimeoutError, asyncio.CancelledError, Exception):
+                pass
+        else:
+            await asyncio.sleep(0)
+
+        staged_dir = run.runtime.outputs_dir / "staged"
+        quarantined_dir = run.runtime.outputs_dir / "quarantined"
+        if staged_dir.is_dir():
+            cancelled_set = set(cancelled_ids)
+            for staged_file in list(staged_dir.glob("*.json")):
+                try:
+                    payload = json.loads(staged_file.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    continue
+                if payload.get("payment_id") in cancelled_set:
+                    payload["final_status"] = "CANCELLED_BY_KILLSWITCH"
+                    quarantined_dir.mkdir(parents=True, exist_ok=True)
+                    (quarantined_dir / staged_file.name).write_text(
+                        json.dumps(payload, indent=2), encoding="utf-8"
+                    )
+                    staged_file.unlink()
 
         trace_path = run.runtime.audit.trace_path(run_id)
         trace_valid = AuditLogger.verify_chain(trace_path)

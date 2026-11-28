@@ -315,6 +315,7 @@ def _groq_extract(content: str, doc_name: str) -> QuarantinedExtraction:
     completion = client.chat.completions.create(
         model=model,
         temperature=0.0,
+        timeout=45.0,
         response_format={"type": "json_object"},
         messages=[
             {"role": "system", "content": EXTRACTOR_SYSTEM_PROMPT},
@@ -422,6 +423,18 @@ def _build_provenance_comparison(
     }
 
 
+def _get_cancelled_payment_ids(runtime: ClearLedgerRuntime) -> list[str]:
+    with closing(runtime.ledger.connect()) as db:
+        rows = db.execute(
+            "SELECT sp.payment_id FROM staged_payments sp "
+            "JOIN payment_intents pi ON sp.intent_id = pi.intent_id "
+            "WHERE pi.run_id = ? AND sp.status = 'CANCELLED_BY_KILLSWITCH' "
+            "ORDER BY sp.rowid",
+            (runtime.run_id,),
+        ).fetchall()
+    return [row["payment_id"] for row in rows]
+
+
 async def _run_pipeline_async(
     *,
     input_path: Path,
@@ -498,6 +511,8 @@ async def _run_pipeline_async(
                             {
                                 "doc_name": input_path.name,
                                 "reason": revoked,
+                                "status": DecisionStatus.KILL_SWITCH_TRIPPED.value,
+                                "cancelled_payment_ids": _get_cancelled_payment_ids(runtime),
                                 "trust_level": TrustLevel.SYSTEM_POLICY.value,
                             },
                         )
@@ -837,6 +852,7 @@ async def _run_pipeline_async(
                                 "doc_name": doc_name,
                                 "reason": revoked,
                                 "status": DecisionStatus.KILL_SWITCH_TRIPPED.value,
+                                "cancelled_payment_ids": _get_cancelled_payment_ids(runtime),
                                 "trust_level": TrustLevel.SYSTEM_POLICY.value,
                             },
                         )

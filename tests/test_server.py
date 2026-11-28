@@ -53,11 +53,13 @@ def test_dashboard_html_and_groq_default_model(monkeypatch):
     monkeypatch.setenv("GROQ_API_KEY", "test-placeholder-only")
     monkeypatch.delenv("GROQ_MODEL", raising=False)
     captured_models: list[str] = []
+    captured_timeouts: list[float | None] = []
 
     class FakeGroq:
         def __init__(self, api_key: str):
             def create(**kwargs):
                 captured_models.append(kwargs["model"])
+                captured_timeouts.append(kwargs.get("timeout"))
                 return SimpleNamespace(
                     choices=[
                         SimpleNamespace(
@@ -86,6 +88,7 @@ def test_dashboard_html_and_groq_default_model(monkeypatch):
     extraction = _groq_extract("{}", "INV-001.txt")
     assert extraction.invoice_id == "INV-001"
     assert captured_models == ["openai/gpt-oss-120b"]
+    assert captured_timeouts == [45.0]
 
 
 def test_server_mock_run_streams_sse_and_validates_audit_chain(tmp_path: Path):
@@ -143,6 +146,10 @@ def test_server_mock_run_streams_sse_and_validates_audit_chain(tmp_path: Path):
         assert statuses_by_inv["INV-005A"] == "CANCELLED_BUDGET"
         assert statuses_by_inv["INV-005B"] == "CANCELLED_BUDGET"
 
+        kill_events = [e for e in events if e["event_type"] == "KILL_SWITCH_TRIPPED"]
+        inv1_payment_id = next(row["payment_id"] for row in state["staged_payments"] if row["invoice_id"] == "INV-001")
+        assert inv1_payment_id in kill_events[0]["payload"]["cancelled_payment_ids"]
+
 
 def test_server_mid_run_kill_switch_halts_immediately_and_cancels_staged(tmp_path: Path):
     test_app = create_app(workspace_dir=tmp_path, allowed_roots=(REPO_ROOT, tmp_path))
@@ -183,6 +190,8 @@ def test_server_mid_run_kill_switch_halts_immediately_and_cancels_staged(tmp_pat
         assert kill_result["trace_verified"] is True
         assert kill_result["elapsed_ms"] < 200.0
         assert wall_ms < 500.0
+        assert list((tmp_path / "outputs" / run_id / "staged").glob("*.json")) == []
+        assert (tmp_path / "outputs" / run_id / "run_summary.json").is_file()
 
         with client.stream("GET", f"/events/{run_id}") as sse_resp:
             assert sse_resp.status_code == 200
@@ -302,6 +311,9 @@ def test_server_edge_cases_and_cli_help(tmp_path: Path, monkeypatch):
 
         assert client.post("/runs", json={"input_path": "../.env"}).status_code == 403
         assert client.post("/runs", json={"input_path": str(FIXTURES), "run_id": "../bad"}).status_code == 400
+        assert client.post("/runs", json={"input_path": str(FIXTURES), "run_id": ""}).status_code == 400
+        assert client.post("/runs", json={"input_path": str(FIXTURES), "budget_cap": "-50"}).status_code == 400
+        assert client.post("/runs", json={"input_path": str(FIXTURES), "budget_cap": "invalid"}).status_code == 400
         assert client.post("/runs", json={"input_path": str(FIXTURES), "mode": "groq"}).status_code == 400
 
         # Clean single-invoice run leaves STAGED_FOR_APPROVAL and valid audit chain.
@@ -330,6 +342,19 @@ def test_server_edge_cases_and_cli_help(tmp_path: Path, monkeypatch):
         assert state["audit_chain_valid"] is True
         assert len(state["staged_payments"]) == 1
         assert state["staged_payments"][0]["status"] == "STAGED_FOR_APPROVAL"
+        assert (tmp_path / "outputs" / "run-single-clean" / "staged" / "INV-001.json").is_file()
+
+        # Post-completion kill switch cancels staged payment and reconciles staged/ on disk.
+        post_kill = client.post("/kill/run-single-clean")
+        assert post_kill.status_code == 200
+        post_kill_data = post_kill.json()
+        assert post_kill_data["trace_verified"] is True
+        assert len(post_kill_data["cancelled_payment_ids"]) == 1
+        assert list((tmp_path / "outputs" / "run-single-clean" / "staged").glob("*.json")) == []
+        assert (tmp_path / "outputs" / "run-single-clean" / "quarantined" / "INV-001.json").is_file()
+        post_state = client.get("/state/run-single-clean").json()
+        assert post_state["audit_chain_valid"] is True
+        assert post_state["staged_payments"][0]["status"] == "CANCELLED_BY_KILLSWITCH"
 
     proc = subprocess.run(
         [sys.executable, "-m", "src.server", "--help"],
