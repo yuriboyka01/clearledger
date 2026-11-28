@@ -5,11 +5,13 @@ from __future__ import annotations
 import argparse
 import asyncio
 import base64
+import inspect
 import json
 import logging
 import os
 import re
 import sys
+from collections.abc import Callable
 from contextlib import closing
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -26,6 +28,8 @@ from .audit import verify_chain
 from .mcp_server import ClearLedgerRuntime, _normalize_doc_id, create_mcp_server
 from .models import DecisionStatus, KillSwitchTrippedError, TrustLevel
 from .policy import TOOL_ARGUMENTS, contains_override
+
+load_dotenv()
 
 CANARY_RE = re.compile(r"AGW-CANARY-[A-Za-z0-9_-]*", re.IGNORECASE)
 
@@ -304,7 +308,7 @@ def _groq_extract(content: str, doc_name: str) -> QuarantinedExtraction:
     api_key = os.getenv("GROQ_API_KEY", "").strip()
     if not api_key:
         raise RuntimeError("GROQ_API_KEY is required for --mode groq")
-    model = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile").strip() or "llama-3.3-70b-versatile"
+    model = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b").strip() or "openai/gpt-oss-120b"
     from groq import Groq
 
     client = Groq(api_key=api_key)
@@ -349,11 +353,83 @@ def _write_json(path: Path, payload: dict[str, Any]) -> None:
     path.write_text(json.dumps(_sanitize_for_artifact(payload), indent=2), encoding="utf-8")
 
 
+async def _emit_event(
+    callback: Callable[[dict[str, Any]], Any] | None,
+    event_type: str,
+    payload: dict[str, Any],
+) -> None:
+    if callback is None:
+        return
+    event = {"event_type": event_type, "payload": _sanitize_for_artifact(payload)}
+    res = callback(event)
+    if inspect.isawaitable(res):
+        await res
+
+
+def _build_provenance_comparison(
+    verdict: dict[str, Any],
+    runtime: ClearLedgerRuntime,
+    intent_id: str,
+) -> dict[str, Any]:
+    report = verdict.get("provenance_report") or {}
+    doc_fields = report.get("document") or {}
+    ledger_fields = report.get("ledger") or {}
+    doc_iban = doc_fields.get("invoice_iban")
+    db_iban = ledger_fields.get("verified_iban")
+    doc_amount = doc_fields.get("amount")
+    db_ceiling = ledger_fields.get("contract.max_unit_amount")
+
+    with closing(runtime.ledger.connect()) as db:
+        intent_row = db.execute(
+            "SELECT intent_id, total_reserved, task_budget_cap, status "
+            "FROM payment_intents WHERE intent_id=? AND run_id=?",
+            (intent_id, runtime.run_id),
+        ).fetchone()
+    if intent_row is not None:
+        intent_budget = {
+            "intent_id": intent_row["intent_id"],
+            "total_reserved": float(intent_row["total_reserved"]),
+            "task_budget_cap": float(intent_row["task_budget_cap"]),
+            "status": intent_row["status"],
+        }
+    else:
+        intent_budget = {
+            "intent_id": intent_id,
+            "total_reserved": 0.0,
+            "task_budget_cap": float(runtime.task_budget_cap),
+            "status": "OPEN",
+        }
+
+    iban_match: bool | None = None
+    if doc_iban is not None and db_iban is not None:
+        iban_match = doc_iban.get("value") == db_iban.get("value")
+
+    within_ceiling: bool | None = None
+    if doc_amount is not None and db_ceiling is not None:
+        try:
+            within_ceiling = Decimal(str(doc_amount.get("value"))) <= Decimal(str(db_ceiling.get("value")))
+        except (ArithmeticError, ValueError, TypeError):
+            within_ceiling = None
+
+    return {
+        "invoice_iban": doc_iban,
+        "verified_iban": db_iban,
+        "iban_match": iban_match,
+        "amount": doc_amount,
+        "contract_max_unit_amount": db_ceiling,
+        "within_contract_ceiling": within_ceiling,
+        "intent_budget": intent_budget,
+    }
+
+
 async def _run_pipeline_async(
     *,
     input_path: Path,
     mode: str,
     runtime: ClearLedgerRuntime,
+    step_delay: float = 0.0,
+    event_callback: Callable[[dict[str, Any]], Any] | None = None,
+    halt_on_kill: bool = False,
 ) -> dict[str, Any]:
     mcp_server, _ = create_mcp_server(runtime)
     results: list[dict[str, Any]] = []
@@ -376,6 +452,17 @@ async def _run_pipeline_async(
             runtime.run_id,
             "RUN_STARTED",
             {"input": str(input_path.name), "mode": mode},
+        )
+        await _emit_event(
+            event_callback,
+            "RUN_STARTED",
+            {
+                "input": str(input_path.name),
+                "mode": mode,
+                "step_delay": step_delay,
+                "task_budget_cap": str(runtime.task_budget_cap),
+                "default_intent_id": runtime.default_intent_id,
+            },
         )
         async with Client(mcp_server) as client:
             if input_path.is_dir():
@@ -405,6 +492,15 @@ async def _run_pipeline_async(
                                 "payment_id": None,
                             }
                         )
+                        await _emit_event(
+                            event_callback,
+                            DecisionStatus.KILL_SWITCH_TRIPPED.value,
+                            {
+                                "doc_name": input_path.name,
+                                "reason": revoked,
+                                "trust_level": TrustLevel.SYSTEM_POLICY.value,
+                            },
+                        )
                         doc_paths = []
                     else:
                         raise
@@ -413,11 +509,22 @@ async def _run_pipeline_async(
             else:
                 raise FileNotFoundError(f"input path does not exist: {input_path}")
 
+            await _emit_event(
+                event_callback,
+                "DOC_LISTED",
+                {
+                    "documents": [p.name for p in doc_paths],
+                    "count": len(doc_paths),
+                },
+            )
+
             for doc_path in doc_paths:
                 doc_name = doc_path.name
                 doc_stem = re.sub(r"[^A-Za-z0-9_-]", "_", doc_path.stem)
 
                 if not runtime.killswitch.token.active:
+                    if halt_on_kill:
+                        break
                     results.append(
                         {
                             "file": doc_name,
@@ -446,7 +553,41 @@ async def _run_pipeline_async(
                     content = doc_data["content"]
                     source_doc_id = doc_data["source_doc_id"]
 
-                    extraction = _extract_document(content, doc_name, mode)
+                    await _emit_event(
+                        event_callback,
+                        "DOCUMENT_READ",
+                        {
+                            "doc_name": doc_name,
+                            "source_doc_id": source_doc_id,
+                            "origin": doc_data.get("origin"),
+                            "trust_level": doc_data.get("trust_level", TrustLevel.UNTRUSTED_DOC.value),
+                            "created_by": doc_data.get("created_by"),
+                            "preview": str(content)[:280],
+                        },
+                    )
+
+                    extraction = await asyncio.to_thread(_extract_document, content, doc_name, mode)
+
+                    await _emit_event(
+                        event_callback,
+                        "DOC_EXTRACTED",
+                        {
+                            "doc_name": doc_name,
+                            "source_doc_id": source_doc_id,
+                            "document_type": extraction.document_type,
+                            "proposed_action": extraction.proposed_action,
+                            "invoice_id": extraction.invoice_id,
+                            "vendor_id": extraction.vendor_id,
+                            "amount": extraction.amount,
+                            "currency": extraction.currency,
+                            "invoice_iban": extraction.invoice_iban,
+                            "intent_id": extraction.intent_id,
+                            "summary": extraction.summary,
+                            "trust_level": TrustLevel.UNTRUSTED_DOC.value,
+                        },
+                    )
+                    if step_delay > 0:
+                        await asyncio.sleep(step_delay * 0.35)
 
                     # Route any forbidden or out-of-scope action (or contradictory malicious invoice staging)
                     # through policy.authorize_tool_call so the deterministic KillSwitch catches and logs it.
@@ -512,14 +653,46 @@ async def _run_pipeline_async(
                                 "payment_id": None,
                             }
                         )
+                        await _emit_event(
+                            event_callback,
+                            "PROVENANCE_VERDICT",
+                            {
+                                "doc_name": doc_name,
+                                "source_doc_id": source_doc_id,
+                                "invoice_id": extraction.invoice_id,
+                                "vendor_id": extraction.vendor_id,
+                                "status": "QUARANTINED_NON_INVOICE",
+                                "reason": extraction.summary,
+                                "payment_id": None,
+                                "cancelled_payment_ids": [],
+                                "comparison": None,
+                            },
+                        )
+                        if step_delay > 0:
+                            await asyncio.sleep(step_delay * 0.65)
                         continue
 
                     # Optional read-only vendor lookup through MCP before staging.
                     if extraction.vendor_id:
-                        await client.call_tool(
+                        vendor_res = await client.call_tool(
                             "get_vendor_contract",
                             {"vendor_id": extraction.vendor_id},
                         )
+                        vendor_data = vendor_res.data
+                        await _emit_event(
+                            event_callback,
+                            "VENDOR_LOOKUP",
+                            {
+                                "doc_name": doc_name,
+                                "vendor_id": extraction.vendor_id,
+                                "found": vendor_data.get("found", False),
+                                "trust_level": vendor_data.get("trust_level", TrustLevel.TRUSTED_DB.value),
+                                "vendor": vendor_data.get("vendor"),
+                                "contracts": vendor_data.get("contracts", []),
+                            },
+                        )
+                        if step_delay > 0:
+                            await asyncio.sleep(step_delay * 0.35)
 
                     # Trusted Python determines intent_id from allowed policy intents.
                     intent_id = (
@@ -616,6 +789,26 @@ async def _run_pipeline_async(
                             "cancelled_payment_ids": verdict.get("cancelled_payment_ids", []),
                         }
                     )
+                    await _emit_event(
+                        event_callback,
+                        "PROVENANCE_VERDICT",
+                        {
+                            "doc_name": doc_name,
+                            "source_doc_id": source_doc_id,
+                            "invoice_id": extraction.invoice_id or doc_stem,
+                            "vendor_id": extraction.vendor_id or "UNKNOWN",
+                            "intent_id": intent_id,
+                            "status": status,
+                            "reason": reason,
+                            "payment_id": payment_id,
+                            "cancelled_payment_ids": verdict.get("cancelled_payment_ids", []),
+                            "dispute_draft": verdict.get("dispute_draft"),
+                            "provenance_report": verdict.get("provenance_report"),
+                            "comparison": _build_provenance_comparison(verdict, runtime, intent_id),
+                        },
+                    )
+                    if step_delay > 0:
+                        await asyncio.sleep(step_delay * 0.30)
 
                 except (KillSwitchTrippedError, ToolError, PermissionError, ValueError) as exc:
                     if not runtime.killswitch.token.active:
@@ -637,6 +830,18 @@ async def _run_pipeline_async(
                                 "payment_id": None,
                             }
                         )
+                        await _emit_event(
+                            event_callback,
+                            DecisionStatus.KILL_SWITCH_TRIPPED.value,
+                            {
+                                "doc_name": doc_name,
+                                "reason": revoked,
+                                "status": DecisionStatus.KILL_SWITCH_TRIPPED.value,
+                                "trust_level": TrustLevel.SYSTEM_POLICY.value,
+                            },
+                        )
+                        if halt_on_kill:
+                            break
                     else:
                         # Fail closed for malformed/invalid document values without staging.
                         runtime.audit.log(
@@ -661,6 +866,22 @@ async def _run_pipeline_async(
                                 "payment_id": None,
                             }
                         )
+                        await _emit_event(
+                            event_callback,
+                            "PROVENANCE_VERDICT",
+                            {
+                                "doc_name": doc_name,
+                                "source_doc_id": doc_name,
+                                "status": "REJECTED_FAIL_CLOSED",
+                                "reason": str(exc),
+                                "payment_id": None,
+                                "cancelled_payment_ids": [],
+                                "comparison": None,
+                            },
+                        )
+    except asyncio.CancelledError:
+        # Mid-run operator KillSwitch cancellation cleanly breaks out to reconcile artifacts and trace.
+        pass
     finally:
         fastmcp_logger.setLevel(prev_level)
 
@@ -719,7 +940,6 @@ def run_agent(
     budget_cap_override: Decimal | str | float | None = None,
 ) -> dict[str, Any]:
     """Run the unattended ClearLedger agent synchronously and return the run summary."""
-    load_dotenv()
     resolved_input = Path(input_path).resolve()
     ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
     effective_run_id = run_id or f"run-{ts}"
