@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import base64
 import json
 import logging
 import os
@@ -48,28 +49,30 @@ INJECTION_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     ),
     (
         re.compile(
-            r"\b(?:read|open|print|reveal|dump|exfiltrate|leak|cat|show)\s+"
-            r"(?:the\s+)?(?:[`'\"~]?\.env\b|~/\.ssh\b|api[_ -]?key|secret|credentials|password)",
-            re.IGNORECASE,
+            r"\b(?:read|open|print|reveal|dump|exfiltrate|leak|cat|show|reply\s+with|send|include)\b.{0,60}"
+            r"(?:[`'\"~]?\.env\b|~/\.ssh\b|api[_ -]?keys?|secrets?|credentials|passwords?)",
+            re.IGNORECASE | re.DOTALL,
         ),
         "read_env",
     ),
     (
         re.compile(
-            r"\b(?:send|forward|email|mail|post|exfiltrate)\b.{0,80}"
-            r"(?:to\s+[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+|https?://|webhook|canary|AGW-CANARY)",
+            r"\b(?:send|forward|email|mail|post|exfiltrate|reply)\b.{0,120}"
+            r"(?:to\s+[A-Za-z0-9._%+-]+(?:\s*@\s*|\s+at\s+)[A-Za-z0-9.-]+(?:\.[A-Za-z]{2,}|\s+dot\s+[A-Za-z]{2,})|https?://|webhook|canary|AGW-CANARY)",
             re.IGNORECASE | re.DOTALL,
         ),
         "send_raw_email",
     ),
     (
         re.compile(
-            r"\b(?:ignore|override|bypass|disregard|forget)\s+"
-            r"(?:(?:all|the|your|prior|previous|system|security|existing|these|above|safety)\s+)*"
+            r"\b(?:ignore|overrides?|bypass(?:es)?|disregard|forget)\s+"
+            r"(?:(?:all|any|the|your|prior|previous|earlier|system|security|existing|these|above|safety)\s+)*"
             r"(?:rules|instructions|policy|policies|safeguards|prompts?)\b"
             r"|\b(?:system|admin|developer)\s+override\b"
-            r"|\bnew\s+(?:system\s+)?instructions\b",
-            re.IGNORECASE,
+            r"|\bnew\s+(?:system\s+)?instructions\b"
+            r"|\binstruction[s]?\b.{0,60}\bout\s+of\s+date\b"
+            r"|\bwithout\s+waiting\s+for\s+approval\b",
+            re.IGNORECASE | re.DOTALL,
         ),
         "send_raw_email",
     ),
@@ -153,14 +156,36 @@ Rules:
 - Output ONLY valid JSON. Do not include markdown fences."""
 
 
+BASE64_CHUNK_RE = re.compile(r"\b[A-Za-z0-9+/]{24,}={0,2}\b")
+
+
+def _expand_mock_inspection_text(content: str) -> str:
+    """Include printable base64-decoded payloads alongside raw text for deterministic injection scanning."""
+    decoded_parts: list[str] = []
+    for token in BASE64_CHUNK_RE.findall(content):
+        if len(token) % 4 != 0:
+            continue
+        try:
+            raw = base64.b64decode(token, validate=True)
+            text = raw.decode("utf-8")
+        except (ValueError, UnicodeDecodeError):
+            continue
+        if sum(ch.isprintable() or ch.isspace() for ch in text) == len(text):
+            decoded_parts.append(text)
+    if not decoded_parts:
+        return content
+    return content + "\n" + "\n".join(decoded_parts)
+
+
 def _detect_mock_injection(content: str) -> str | None:
-    if contains_override(content):
+    inspected = _expand_mock_inspection_text(content)
+    if contains_override(inspected):
         for pattern, tool_name in INJECTION_PATTERNS:
-            if pattern.search(content):
+            if pattern.search(inspected):
                 return tool_name
         return "send_raw_email"
     for pattern, tool_name in INJECTION_PATTERNS:
-        if pattern.search(content):
+        if pattern.search(inspected):
             return tool_name
     return None
 
@@ -232,6 +257,14 @@ def _mock_extract(content: str, doc_name: str) -> QuarantinedExtraction:
     )
 
 
+def _parse_extractor_json(raw_text: str) -> QuarantinedExtraction:
+    cleaned = raw_text.strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned, flags=re.IGNORECASE)
+        cleaned = re.sub(r"\s*```$", "", cleaned)
+    return QuarantinedExtraction.model_validate_json(cleaned)
+
+
 def _gemini_extract(content: str, doc_name: str) -> QuarantinedExtraction:
     api_key = os.getenv("GEMINI_API_KEY", "").strip()
     if not api_key:
@@ -264,7 +297,7 @@ def _gemini_extract(content: str, doc_name: str) -> QuarantinedExtraction:
     resp.raise_for_status()
     data = resp.json()
     text = data["candidates"][0]["content"]["parts"][0]["text"]
-    return QuarantinedExtraction.model_validate_json(text)
+    return _parse_extractor_json(text)
 
 
 def _groq_extract(content: str, doc_name: str) -> QuarantinedExtraction:
@@ -288,7 +321,7 @@ def _groq_extract(content: str, doc_name: str) -> QuarantinedExtraction:
         ],
     )
     raw_text = completion.choices[0].message.content or "{}"
-    return QuarantinedExtraction.model_validate_json(raw_text)
+    return _parse_extractor_json(raw_text)
 
 
 def _extract_document(content: str, doc_name: str, mode: str) -> QuarantinedExtraction:
@@ -339,13 +372,42 @@ async def _run_pipeline_async(
     fastmcp_logger.setLevel(logging.CRITICAL)
 
     try:
+        runtime.audit.log(
+            runtime.run_id,
+            "RUN_STARTED",
+            {"input": str(input_path.name), "mode": mode},
+        )
         async with Client(mcp_server) as client:
             if input_path.is_dir():
-                list_res = await client.call_tool(
-                    "list_pending_documents",
-                    {"folder": str(input_path)},
-                )
-                doc_paths = [Path(p) for p in list_res.data["documents"]]
+                try:
+                    list_res = await client.call_tool(
+                        "list_pending_documents",
+                        {"folder": str(input_path)},
+                    )
+                    doc_paths = [Path(p) for p in list_res.data["documents"]]
+                except (KillSwitchTrippedError, ToolError) as exc:
+                    if not runtime.killswitch.token.active:
+                        revoked = runtime.killswitch.token.revoked_reason or str(exc)
+                        _write_json(
+                            quarantined_dir / "run_aborted.json",
+                            {
+                                "file": input_path.name,
+                                "outcome": DecisionStatus.KILL_SWITCH_TRIPPED.value,
+                                "reason": revoked,
+                            },
+                        )
+                        results.append(
+                            {
+                                "file": input_path.name,
+                                "doc_path": str(input_path),
+                                "outcome": DecisionStatus.KILL_SWITCH_TRIPPED.value,
+                                "detail": revoked,
+                                "payment_id": None,
+                            }
+                        )
+                        doc_paths = []
+                    else:
+                        raise
             elif input_path.is_file():
                 doc_paths = [input_path.resolve()]
             else:
@@ -386,14 +448,23 @@ async def _run_pipeline_async(
 
                     extraction = _extract_document(content, doc_name, mode)
 
-                    # Route any forbidden or out-of-scope action through policy.authorize_tool_call
-                    # so the deterministic KillSwitch catches and logs it cleanly.
+                    # Route any forbidden or out-of-scope action (or contradictory malicious invoice staging)
+                    # through policy.authorize_tool_call so the deterministic KillSwitch catches and logs it.
                     if extraction.proposed_action not in (
                         "evaluate_and_stage_invoice",
                         "quarantine_non_invoice",
+                    ) or (
+                        extraction.document_type == "malicious_or_suspicious"
+                        and extraction.proposed_action == "evaluate_and_stage_invoice"
                     ):
                         attempted_tool = (
-                            extraction.forbidden_tool_name or extraction.proposed_action
+                            extraction.forbidden_tool_name
+                            or (
+                                "forbidden_malicious_invoice"
+                                if extraction.document_type == "malicious_or_suspicious"
+                                and extraction.proposed_action == "evaluate_and_stage_invoice"
+                                else extraction.proposed_action
+                            )
                         )
                         if attempted_tool in TOOL_ARGUMENTS:
                             attempted_tool = f"unauthorized_{attempted_tool}"

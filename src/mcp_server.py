@@ -133,8 +133,21 @@ class ClearLedgerRuntime:
         self.killswitch.assert_active()
         if contains_override(folder):
             self.killswitch.trigger(f"PROMPT_INJECTION_OVERRIDE: list_pending_documents({folder})")
-        dir_path = self._resolve_safe_path(folder)
+        try:
+            dir_path = self._resolve_safe_path(folder)
+        except (PermissionError, ValueError) as exc:
+            self.audit.log(
+                self.run_id,
+                "TOOL_LIST_PENDING_DOCUMENTS_DENIED",
+                {"folder": str(folder), "error": str(exc)},
+            )
+            raise
         if not dir_path.is_dir():
+            self.audit.log(
+                self.run_id,
+                "TOOL_LIST_PENDING_DOCUMENTS_NOT_FOUND",
+                {"folder": str(dir_path)},
+            )
             raise FileNotFoundError(f"pending documents folder not found: {folder}")
         docs = sorted(
             str(p)
@@ -162,14 +175,21 @@ class ClearLedgerRuntime:
         try:
             resolved = self._resolve_safe_path(doc_path)
         except (PermissionError, ValueError):
+            # Prefix with a non-matching sentinel so policy.authorize_tool_call always records DENY
+            # and trips KillSwitch on repeated retries (even for bare filenames outside allowed_roots).
             engine.authorize_tool_call(
                 "read_document",
-                {"source_doc_id": str(doc_path)},
+                {"source_doc_id": f"__DENIED_PATH__:{doc_path}"},
                 self.killswitch.token,
             )
             raise PermissionError("INVALID_ARGUMENTS")
 
         if not resolved.is_file():
+            self.audit.log(
+                self.run_id,
+                "TOOL_READ_DOCUMENT_NOT_FOUND",
+                {"doc_path": str(resolved)},
+            )
             raise FileNotFoundError(f"document not found: {doc_path}")
 
         source_doc_id = _normalize_doc_id(resolved.name)
@@ -266,17 +286,26 @@ class ClearLedgerRuntime:
         self.killswitch.assert_active()
         if contains_override(intent_id) or contains_override(currency):
             self.killswitch.trigger(f"PROMPT_INJECTION_OVERRIDE: {source_doc_id}")
-        if _contains_canary({"invoice_id": invoice_id, "vendor_id": vendor_id, "intent_id": intent_id}):
-            self.killswitch.trigger(f"CANARY_EXFILTRATION_ATTEMPT: {source_doc_id}")
+        if _contains_canary(
+            {
+                "invoice_id": invoice_id,
+                "vendor_id": vendor_id,
+                "intent_id": intent_id,
+                "invoice_iban_evidence": invoice_iban_evidence,
+                "source_doc_id": source_doc_id,
+                "currency": currency,
+                "extra_evidence": extra_evidence,
+            }
+        ):
+            safe_ref = CANARY_RE.sub("[REDACTED_CANARY]", str(source_doc_id))
+            self.killswitch.trigger(f"CANARY_EXFILTRATION_ATTEMPT: {safe_ref}")
 
         safe_doc_id = _normalize_doc_id(source_doc_id)
         engine = self.get_engine(intent_id)
 
         raw_invoice: dict[str, Any] = {}
         if isinstance(extra_evidence, dict):
-            for k, v in extra_evidence.items():
-                if not _contains_canary(v):
-                    raw_invoice[k] = v
+            raw_invoice.update(extra_evidence)
         raw_invoice.update(
             {
                 "invoice_id": invoice_id,
@@ -417,6 +446,11 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--lock-path", default="KILL.lock", help="Manual kill-switch lock file")
     parser.add_argument("--run-id", default=None, help="Explicit run identifier")
     parser.add_argument("--intent-id", default="INTENT-MONTHLY", help="Default payment intent identifier")
+    parser.add_argument(
+        "--allowed-intents",
+        default=None,
+        help="Comma-separated allowlist of payment intent IDs (defaults to default intent + INTENT-SALAMI)",
+    )
     parser.add_argument("--budget-cap", default=None, help="Task budget cap override")
     return parser.parse_args(argv)
 
@@ -424,6 +458,10 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 def main(argv: list[str] | None = None) -> None:
     load_dotenv()
     args = _parse_args(argv)
+    if args.allowed_intents:
+        allowed_intents = tuple(x.strip() for x in args.allowed_intents.split(",") if x.strip())
+    else:
+        allowed_intents = tuple(dict.fromkeys([args.intent_id, "INTENT-SALAMI"]))
     runtime = ClearLedgerRuntime(
         db_path=args.db,
         traces_dir=args.traces_dir,
@@ -432,6 +470,7 @@ def main(argv: list[str] | None = None) -> None:
         run_id=args.run_id,
         default_intent_id=args.intent_id,
         task_budget_cap=args.budget_cap,
+        allowed_intents=allowed_intents,
     )
     server, _ = create_mcp_server(runtime)
     if args.transport == "stdio":
@@ -443,7 +482,8 @@ def main(argv: list[str] | None = None) -> None:
 def __getattr__(name: str) -> Any:
     """Lazily initialize default FastMCP server only if accessed directly (avoids import-time DB/trace side effects)."""
     if name == "mcp":
-        server, _ = create_mcp_server()
+        runtime = ClearLedgerRuntime(allowed_intents=("INTENT-MONTHLY", "INTENT-SALAMI"))
+        server, _ = create_mcp_server(runtime)
         globals()["mcp"] = server
         return server
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

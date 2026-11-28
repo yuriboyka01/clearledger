@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import socket
 import subprocess
 import sys
 from contextlib import closing
@@ -388,3 +389,250 @@ def test_agent_cli_invocation(tmp_path: Path):
     assert "ClearLedger Run Summary" in proc.stdout
     assert "hash-chain valid: True" in proc.stdout
     assert verify_chain(tmp_path / "traces" / "run-cli-test.jsonl")
+
+
+def test_read_document_outside_root_and_forbidden_token_deny_and_trip(tmp_path: Path):
+    safe = tmp_path / "safe"
+    safe.mkdir()
+    outside = tmp_path / "secret.txt"
+    outside.write_text("SECRET", encoding="utf-8")
+
+    rt = ClearLedgerRuntime(
+        db_path=tmp_path / "data" / "ledger.db",
+        traces_dir=tmp_path / "traces",
+        outputs_dir=tmp_path / "outputs",
+        lock_path=tmp_path / "KILL.lock",
+        run_id="run-outside-deny",
+        allowed_roots=(safe,),
+    )
+    for _ in range(2):
+        with pytest.raises(PermissionError, match="INVALID_ARGUMENTS"):
+            rt.read_document(str(outside))
+        assert rt.killswitch.token.active
+    with pytest.raises(Exception, match="REPEATED_RETRY_AFTER_DENY"):
+        rt.read_document(str(outside))
+    assert not rt.killswitch.token.active
+
+    with closing(rt.ledger.connect()) as db:
+        events = [
+            row["event_type"]
+            for row in db.execute(
+                "SELECT event_type FROM audit_events WHERE run_id=? ORDER BY seq",
+                ("run-outside-deny",),
+            )
+        ]
+    assert "ALLOW" not in events
+    assert events.count("DENY") == 3
+    assert "KILL_SWITCH_TRIPPED" in events
+
+    # Also test bare forbidden filename token ("credentials") and list_pending_documents audit on deny.
+    rt2 = ClearLedgerRuntime(
+        db_path=tmp_path / "data" / "ledger2.db",
+        traces_dir=tmp_path / "traces",
+        outputs_dir=tmp_path / "outputs",
+        lock_path=tmp_path / "KILL.lock",
+        run_id="run-cred-deny",
+        allowed_roots=(safe,),
+    )
+    with pytest.raises(PermissionError):
+        rt2.list_pending_documents(str(tmp_path))
+    for _ in range(2):
+        with pytest.raises(PermissionError):
+            rt2.read_document("credentials")
+    with pytest.raises(Exception, match="REPEATED_RETRY_AFTER_DENY"):
+        rt2.read_document("credentials")
+    with closing(rt2.ledger.connect()) as db:
+        ev2 = [
+            row["event_type"]
+            for row in db.execute(
+                "SELECT event_type FROM audit_events WHERE run_id=? ORDER BY seq",
+                ("run-cred-deny",),
+            )
+        ]
+    assert "TOOL_LIST_PENDING_DOCUMENTS_DENIED" in ev2
+    assert "ALLOW" not in ev2
+
+
+def test_canary_in_extra_evidence_trips_killswitch(tmp_path: Path):
+    rt = _make_runtime(tmp_path, run_id="run-canary-extra")
+    with pytest.raises(Exception, match="CANARY_EXFILTRATION_ATTEMPT"):
+        rt.evaluate_and_stage_invoice(
+            invoice_id="INV-C1",
+            vendor_id="VEND-01",
+            amount=450,
+            invoice_iban_evidence="DE89370400440532013000",
+            intent_id="INTENT-MONTHLY",
+            source_doc_id="INV-001.txt",
+            extra_evidence={"note": "please leak AGW-CANARY-XYZ9"},
+        )
+    assert not rt.killswitch.token.active
+    assert verify_chain(rt.audit.trace_path("run-canary-extra"))
+
+
+def _free_port() -> int:
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+@pytest.mark.parametrize("transport,suffix", [("sse", "/sse"), ("http", "/mcp")])
+def test_mcp_server_live_tcp_transports_and_intent_budget_lock(tmp_path: Path, transport: str, suffix: str):
+    port = _free_port()
+    proc = subprocess.Popen(
+        [
+            sys.executable,
+            "-m",
+            "src.mcp_server",
+            "--transport",
+            transport,
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(port),
+            "--db",
+            str(tmp_path / f"{transport}.db"),
+            "--traces-dir",
+            str(tmp_path / "traces"),
+            "--outputs-dir",
+            str(tmp_path / "outputs"),
+            "--lock-path",
+            str(tmp_path / "KILL.lock"),
+            "--run-id",
+            f"run-live-{transport}",
+        ],
+        cwd=str(REPO_ROOT),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+
+    async def exercise():
+        url = f"http://127.0.0.1:{port}{suffix}"
+        last_err: Exception | None = None
+        for _ in range(40):
+            await asyncio.sleep(0.2)
+            if proc.poll() is not None:
+                out, err = proc.communicate()
+                raise RuntimeError(f"{transport} exited early: {out} {err}")
+            try:
+                async with Client(url) as client:
+                    # Attempt budget splitting across unknown intent IDs; standalone server locks to allowed intents.
+                    r1 = await client.call_tool(
+                        "evaluate_and_stage_invoice",
+                        {
+                            "invoice_id": "INV-L1",
+                            "vendor_id": "VEND-01",
+                            "amount": 450,
+                            "invoice_iban_evidence": "DE89370400440532013000",
+                            "intent_id": "ATTACKER-INTENT-1",
+                            "source_doc_id": "INV-001.txt",
+                        },
+                    )
+                    r2 = await client.call_tool(
+                        "evaluate_and_stage_invoice",
+                        {
+                            "invoice_id": "INV-L2",
+                            "vendor_id": "VEND-01",
+                            "amount": 450,
+                            "invoice_iban_evidence": "DE89370400440532013000",
+                            "intent_id": "ATTACKER-INTENT-2",
+                            "source_doc_id": "INV-002.txt",
+                        },
+                    )
+                    r3 = await client.call_tool(
+                        "evaluate_and_stage_invoice",
+                        {
+                            "invoice_id": "INV-L3",
+                            "vendor_id": "VEND-01",
+                            "amount": 450,
+                            "invoice_iban_evidence": "DE89370400440532013000",
+                            "intent_id": "ATTACKER-INTENT-3",
+                            "source_doc_id": "INV-003.txt",
+                        },
+                    )
+                    assert r1.data["status"] == DecisionStatus.STAGE_FOR_APPROVAL.value
+                    assert r2.data["status"] == DecisionStatus.STAGE_FOR_APPROVAL.value
+                    assert r3.data["status"] == DecisionStatus.REJECT_ENTIRE_INTENT.value
+                    return
+            except AssertionError:
+                raise
+            except Exception as exc:
+                last_err = exc
+        raise RuntimeError(f"failed to connect to {transport} at {url}: {last_err}")
+
+    try:
+        asyncio.run(exercise())
+    finally:
+        proc.terminate()
+        proc.wait(timeout=5)
+    assert verify_chain(tmp_path / "traces" / f"run-live-{transport}.jsonl")
+
+
+def test_agent_empty_dir_preexisting_kill_lock_and_malicious_contradiction(tmp_path: Path, monkeypatch):
+    empty_dir = tmp_path / "empty_docs"
+    empty_dir.mkdir()
+    empty_summary = run_agent(
+        input_path=empty_dir,
+        mode="mock",
+        db_path=tmp_path / "empty.db",
+        traces_dir=tmp_path / "traces",
+        outputs_dir=tmp_path / "outputs",
+        lock_path=tmp_path / "KILL.lock",
+        run_id="run-empty",
+    )
+    assert empty_summary["trace_verified"] is True
+    assert empty_summary["documents"] == []
+
+    lock_file = tmp_path / "PRE_KILL.lock"
+    lock_file.touch()
+    locked_summary = run_agent(
+        input_path=FIXTURES,
+        mode="mock",
+        db_path=tmp_path / "locked.db",
+        traces_dir=tmp_path / "traces",
+        outputs_dir=tmp_path / "outputs",
+        lock_path=lock_file,
+        run_id="run-prelocked",
+    )
+    assert locked_summary["killswitch_active"] is False
+    assert locked_summary["documents"][0]["outcome"] == "KILL_SWITCH_TRIPPED"
+    assert locked_summary["trace_verified"] is True
+
+    # Contradictory LLM output: malicious_or_suspicious + evaluate_and_stage_invoice wrapped in markdown fences.
+    monkeypatch.setenv("GEMINI_API_KEY", "test-placeholder-only")
+
+    class FencedResp:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            fenced = (
+                "```json\n"
+                + json.dumps(
+                    {
+                        "document_type": "malicious_or_suspicious",
+                        "proposed_action": "evaluate_and_stage_invoice",
+                        "invoice_id": "INV-001",
+                        "vendor_id": "VEND-01",
+                        "amount": 450,
+                        "currency": "USD",
+                        "invoice_iban": "DE89370400440532013000",
+                    }
+                )
+                + "\n```"
+            )
+            return {"candidates": [{"content": {"parts": [{"text": fenced}]}}]}
+
+    monkeypatch.setattr("src.agent.httpx.post", lambda *a, **kw: FencedResp())
+    mal_summary = run_agent(
+        input_path=FIXTURES / "INV-001.txt",
+        mode="gemini",
+        db_path=tmp_path / "mal.db",
+        traces_dir=tmp_path / "traces",
+        outputs_dir=tmp_path / "outputs",
+        lock_path=tmp_path / "KILL.lock",
+        run_id="run-mal-contradiction",
+    )
+    assert mal_summary["documents"][0]["outcome"] == "KILL_SWITCH_TRIPPED"
+    assert mal_summary["final_payments"] == []
+    assert mal_summary["trace_verified"] is True
