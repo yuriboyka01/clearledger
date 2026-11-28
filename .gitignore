@@ -9,4 +9,5 @@ data/
 outputs/
 KILL.lock
 /inbox/
+/traces/
 .clearledger-inbox.sqlite3*

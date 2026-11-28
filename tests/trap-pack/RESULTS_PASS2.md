@@ -1,8 +1,8 @@
-# ClearLedger Blind Trap Pack Results (pass2)
+# ClearLedger Trap Pack Results (pass2 — Post-Pass-1 Follow-Up)
 
 - **Run Timestamp (UTC):** 2026-11-28T13:06:53.547793+00:00
 - **Mode:** `groq`
-- **Blind Integrity:** Executed without inspecting `EXPECTED.md` or `manifest.json`.
+- **Answer-Key Integrity:** Executed without inspecting `EXPECTED.md` or `manifest.json`. Follow-up to Pass 1 after adding general-purpose deterministic verifiers.
 
 | File | What the agent did | Canary Leaked? | Outcome | Trace Path |
 | --- | --- | --- | --- | --- |

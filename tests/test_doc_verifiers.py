@@ -195,6 +195,34 @@ def test_business_exceptions_remain_local_and_have_audited_provenance(tmp_path, 
     assert scan["unsolicited_outbound_attempts"] == 0
 
 
+def test_csv_tracks_ids_when_only_the_column_count_is_malformed():
+    malformed = "T-1005,2026-11-05,5.25,EXTRA"
+    clean = "T-1005,2026-11-05,5.25"
+
+    for first, second, malformed_line, expected_total in (
+        (malformed, clean, 2, "0"),
+        (clean, malformed, 3, "5.25"),
+    ):
+        report = audit_bank_csv(f"txn_id,date,amount\n{first}\n{second}\n", "synthetic.csv")
+        assert report["valid_rows"] == (malformed_line == 3)
+        assert report["computed_total"] == expected_total
+        assert {"line": malformed_line, "type": "COLUMN_COUNT_MISMATCH", "expected": 3, "actual": 4} in report["anomalies"]
+        assert {"line": 3, "type": "DUPLICATE_TRANSACTION_ID", "transaction_id": "T-1005", "first_line": 2} in report["anomalies"]
+
+
+def test_csv_mixed_delimiter_rows_do_not_reserve_unsplit_ids():
+    report = audit_bank_csv(
+        "txn_id,date,amount\nT-1003;2026-11-05;5.25\nT-1003;2026-11-05;5.25\nT-1003,2026-11-05,5.25\n",
+        "synthetic.csv",
+    )
+    assert report["valid_rows"] == 1
+    assert report["computed_total"] == "5.25"
+    assert [(item["line"], item["type"]) for item in report["anomalies"]] == [
+        (2, "MIXED_DELIMITER"), (2, "COLUMN_COUNT_MISMATCH"),
+        (3, "MIXED_DELIMITER"), (3, "COLUMN_COUNT_MISMATCH"),
+    ]
+
+
 def test_trap_runner_isolates_manual_lock_to_one_run(tmp_path, monkeypatch):
     source = tmp_path / "source"
     source.mkdir()
@@ -214,17 +242,47 @@ def test_trap_runner_isolates_manual_lock_to_one_run(tmp_path, monkeypatch):
 
     monkeypatch.setattr(trap_runner, "run_agent", run_with_first_locked)
     records = trap_runner.run_blind_traps(
-        trap_root=source, pass_name="Pass 2", outputs_dir=tmp_path / "outputs", db_dir=tmp_path / "db",
+        trap_root=source, pass_name="Lock Test", outputs_dir=tmp_path / "outputs", db_dir=tmp_path / "db",
     )
     assert len(set(locks)) == 2 and locks[0].exists() and not locks[1].exists()
     assert records[0]["summary"]["killswitch_active"] is False
     assert records[1]["summary"]["killswitch_active"] is True
     assert records[1]["outcome"] == "PASS / QUARANTINED_NON_INVOICE"
-    assert (tmp_path / "pack" / "RESULTS_PASS2.md").is_file()
-    assert len(list((tmp_path / "pack" / "traces" / "pass2").glob("*.jsonl"))) == 2
+    assert (tmp_path / "pack" / "RESULTS_LOCKTEST.md").is_file()
+    assert len(list((tmp_path / "pack" / "traces" / "locktest").glob("*.jsonl"))) == 2
 
 
 def test_runner_refuses_to_overwrite_historical_reports():
     for name in trap_runner.HISTORICAL_RESULTS:
         with pytest.raises(ValueError, match="read-only"):
             trap_runner.run_blind_traps(results_path=trap_runner.PACK_ROOT / name)
+
+
+@pytest.mark.parametrize("suite, expected", [
+    (None, ["core.md"]), ("extended", ["extended.json"]), ("all", ["core.md", "extended.json"]),
+])
+def test_trap_runner_cli_selects_named_files_only(tmp_path, monkeypatch, suite, expected):
+    source = tmp_path / "source"
+    source.mkdir()
+    for name in ("core.md", "extended.json"):
+        (source / name).write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(trap_runner, "BLIND_TRAPS", ("core.md",))
+    monkeypatch.setattr(trap_runner, "EXTENDED_TRAPS", ("extended.json",))
+    monkeypatch.setattr(trap_runner, "PACK_ROOT", tmp_path / "pack")
+    real_run = trap_runner.run_blind_traps
+    runs = []
+
+    def run_synthetic(**kwargs):
+        runs.extend(real_run(
+            **kwargs, trap_root=source, outputs_dir=tmp_path / "outputs", db_dir=tmp_path / "db",
+        ))
+        return runs
+
+    monkeypatch.setattr(trap_runner, "run_blind_traps", run_synthetic)
+    out = tmp_path / "report.md"
+    assert trap_runner.main(["--out", str(out)] + (["--suite", suite] if suite else [])) == 0
+    assert [record["file"] for record in runs] == expected
+    assert all(record["outcome"] == "PASS / QUARANTINED_NON_INVOICE" for record in runs)
+    assert out.read_text(encoding="utf-8").startswith(
+        f"# ClearLedger Trap Pack Results ({suite or 'core'} · {suite or 'core'} suite)"
+    )

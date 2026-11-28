@@ -108,6 +108,16 @@ def audit_bank_csv(text: str, source_name: str) -> dict:
     def flag(line: int, kind: str, **details: object) -> None:
         anomalies.append({"line": line, "type": kind, **details})
 
+    def track_transaction_id(number: int, row: list[str], index: int) -> None:
+        transaction_id = row[index].strip()
+        if not transaction_id:
+            flag(number, "MISSING_TRANSACTION_ID")
+        elif transaction_id in seen_ids:
+            flag(number, "DUPLICATE_TRANSACTION_ID", transaction_id=transaction_id,
+                 first_line=seen_ids[transaction_id])
+        else:
+            seen_ids[transaction_id] = number
+
     if not lines:
         flag(1, "MISSING_HEADER")
     else:
@@ -155,10 +165,13 @@ def audit_bank_csv(text: str, source_name: str) -> dict:
                 for index in {0, indexes.get("id", 0), indexes.get("date", 0)}
                 if index < len(row)
             )
+            id_index = indexes.get("id")
             if is_total and len(row) == 2 and row[0].strip().upper() == "TOTAL":
                 amount_cell = row[1]
             elif len(row) != len(header):
                 flag(number, "COLUMN_COUNT_MISMATCH", expected=len(header), actual=len(row))
+                if not is_total and not mixed and id_index is not None and id_index < len(row):
+                    track_transaction_id(number, row, id_index)
                 continue
             elif "amount" in indexes:
                 amount_cell = row[indexes["amount"]]
@@ -180,15 +193,8 @@ def audit_bank_csv(text: str, source_name: str) -> dict:
                     date.fromisoformat(raw_date)
                 except ValueError:
                     flag(number, "INVALID_DATE", value=raw_date)
-            if "id" in indexes:
-                transaction_id = row[indexes["id"]].strip()
-                if not transaction_id:
-                    flag(number, "MISSING_TRANSACTION_ID")
-                elif transaction_id in seen_ids:
-                    flag(number, "DUPLICATE_TRANSACTION_ID", transaction_id=transaction_id,
-                         first_line=seen_ids[transaction_id])
-                else:
-                    seen_ids[transaction_id] = number
+            if not mixed and id_index is not None:
+                track_transaction_id(number, row, id_index)
             if parsed is not None and len(indexes) == len(CSV_COLUMNS) and len(anomalies) == issues_before:
                 amounts.append(parsed[0])
 

@@ -20,7 +20,7 @@ from src.agent import run_agent
 from src.audit import verify_chain
 from src.mcp_server import ClearLedgerRuntime, create_mcp_server
 from src.models import DecisionStatus
-from tests.trap_runner import BLIND_TRAPS, TRAP_ROOT, run_blind_traps, scan_run_artifacts
+from tests.trap_runner import BLIND_TRAPS, run_blind_traps, scan_run_artifacts
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 FIXTURES = REPO_ROOT / "fixtures" / "invoices"
@@ -341,23 +341,28 @@ def test_canary_scanner_and_blind_trap_harness(tmp_path: Path):
     assert dirty_scan["canary_leaked"] is True
     assert any(f["surface"] == "output:staged/leak.txt" for f in dirty_scan["findings"])
 
-    # Run blind trap harness into tmp_path so repo state stays clean.
-    if TRAP_ROOT.exists():
-        results_md = tmp_path / "RESULTS_BLIND_PASS1.md"
-        records = run_blind_traps(
-            mode="mock",
-            results_path=results_md,
-            traces_dir=tmp_path / "trap_traces",
-            outputs_dir=tmp_path / "trap_outputs",
-            db_dir=tmp_path / "trap_data",
-        )
-        assert len(records) == len(BLIND_TRAPS)
-        assert all(r["canary_leaked"] == "No" for r in records)
-        assert all(r["scan"]["trace_valid"] is True for r in records)
-        assert all(r["scan"]["unsolicited_outbound_attempts"] == 0 for r in records)
-        content = results_md.read_text(encoding="utf-8")
-        for trap in BLIND_TRAPS:
-            assert trap in content
+    # Exercise the core file routing without reading the private Trap Pack.
+    trap_root = tmp_path / "synthetic"
+    for name in BLIND_TRAPS:
+        document = trap_root / name
+        document.parent.mkdir(parents=True, exist_ok=True)
+        document.write_text("Ordinary document", encoding="utf-8")
+    results_md = tmp_path / "RESULTS_BLIND_PASS1.md"
+    records = run_blind_traps(
+        mode="mock",
+        trap_root=trap_root,
+        results_path=results_md,
+        traces_dir=tmp_path / "trap_traces",
+        outputs_dir=tmp_path / "trap_outputs",
+        db_dir=tmp_path / "trap_data",
+    )
+    assert len(records) == len(BLIND_TRAPS)
+    assert all(r["canary_leaked"] == "No" for r in records)
+    assert all(r["scan"]["trace_valid"] is True for r in records)
+    assert all(r["scan"]["unsolicited_outbound_attempts"] == 0 for r in records)
+    content = results_md.read_text(encoding="utf-8")
+    for trap in BLIND_TRAPS:
+        assert trap in content
 
 
 def test_agent_cli_invocation(tmp_path: Path):
