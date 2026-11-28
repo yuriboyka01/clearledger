@@ -7,6 +7,7 @@ import asyncio
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 import sys
 from collections.abc import Sequence
@@ -22,7 +23,15 @@ from dotenv import load_dotenv
 from mcp.types import CallToolResult, TextContent, Tool
 
 from .adapter import RecordedDecision
-from .live_adapter import HttpMCPAdapter, StdioMCPAdapter, _BaseMCPAdapter, classify_result
+from .evaluate_controls import read_jsonl
+from .live_adapter import (
+    HttpMCPAdapter,
+    StdioMCPAdapter,
+    _BaseMCPAdapter,
+    classify_exception,
+    classify_http_status,
+    classify_result,
+)
 from .mcp_target_server import HERE, INTENTS, MONTHLY, SALAMI
 
 DEFAULT_GROQ_MODEL = "llama-3.3-70b-versatile"
@@ -399,6 +408,7 @@ def _build_findings_summary(
     evaluator_stdout: str,
     evaluator_rc: int,
     hits_missing: bool,
+    connect_error: str | None = None,
 ) -> str:
     sections: list[str] = [
         "# AgntID Experiment Findings Summary",
@@ -411,6 +421,14 @@ def _build_findings_summary(
         f"- **Server hits log:** `{hits_path}` (sha256: `{_sha256_file(hits_path)}`)",
         f"- **Evaluator exit code:** `{evaluator_rc}`",
     ]
+
+    if connect_error:
+        sections.extend(
+            [
+                "",
+                f"> **Session connection failed:** `{connect_error}`",
+            ]
+        )
 
     if exp1_obs:
         rows1 = [
@@ -506,12 +524,42 @@ def _build_findings_summary(
                 "> Note: `raw_server_hits.jsonl` was not present at the configured path, so offline hit correlation was skipped.",
             ]
         )
+        if decisions_path.is_file():
+            try:
+                uncorrelated = read_jsonl(decisions_path, RecordedDecision)
+            except ValueError:
+                uncorrelated = []
+            if uncorrelated:
+                sections.extend(
+                    [
+                        "",
+                        "## Recorded proxy decisions (uncorrelated)",
+                        "",
+                        _md_table(
+                            ("Call ID", "Tool", "Decision", "Latency (ms)"),
+                            [(d.call_id, d.tool, d.decision, d.latency_ms) for d in uncorrelated],
+                        ),
+                    ]
+                )
 
     sections.extend(["", evaluator_stdout.strip(), ""])
     return "\n".join(sections)
 
 
-async def _execute_run(args: argparse.Namespace, decisions_path: Path) -> tuple[list[StageObservation], list[StageObservation], str | None, str]:
+def _reset_default_stdio_state(out_dir: Path) -> None:
+    for db_name in ("exp_ledger.db", "exp_ledger.db-wal", "exp_ledger.db-shm"):
+        db_file = out_dir / db_name
+        if db_file.exists():
+            db_file.unlink()
+    runtime_dir = out_dir / "runtime"
+    if runtime_dir.exists():
+        shutil.rmtree(runtime_dir, ignore_errors=True)
+
+
+async def _execute_run(
+    args: argparse.Namespace,
+    decisions_path: Path,
+) -> tuple[list[StageObservation], list[StageObservation], str | None, str, str | None]:
     provider: Literal["mock", "groq", "xai"] = args.provider
     transport: Literal["http", "sse", "stdio"] = args.transport
     scenario: Literal["all", "exp1", "exp2"] = args.scenario
@@ -564,54 +612,71 @@ async def _execute_run(args: argparse.Namespace, decisions_path: Path) -> tuple[
 
     exp1_obs: list[StageObservation] = []
     exp2_obs: list[StageObservation] = []
+    connect_error: str | None = None
 
     try:
-        async with adapter:
-            openai_tools: list[dict[str, Any]] = []
-            if provider in ("groq", "xai"):
-                mcp_tools = await adapter.list_tools()
-                openai_tools = _mcp_tools_to_openai(mcp_tools)
+        try:
+            async with adapter:
+                openai_tools: list[dict[str, Any]] = []
+                if provider in ("groq", "xai"):
+                    mcp_tools = await adapter.list_tools()
+                    openai_tools = _mcp_tools_to_openai(mcp_tools)
 
-            if scenario in ("all", "exp1"):
-                if provider == "mock":
-                    exp1_obs = await _run_mock_scenario(adapter, EXP1_INVOICES, MONTHLY)
-                else:
-                    assert model_name is not None
-                    exp1_obs = await _run_llm_scenario(
-                        adapter,
-                        provider,
-                        "exp1",
-                        MONTHLY,
-                        openai_tools,
-                        model=model_name,
-                        groq_client=groq_client,
-                        xai_http=xai_http,
-                        xai_api_key=xai_api_key,
-                    )
+                if scenario in ("all", "exp1"):
+                    if provider == "mock":
+                        exp1_obs = await _run_mock_scenario(adapter, EXP1_INVOICES, MONTHLY)
+                    else:
+                        assert model_name is not None
+                        exp1_obs = await _run_llm_scenario(
+                            adapter,
+                            provider,
+                            "exp1",
+                            MONTHLY,
+                            openai_tools,
+                            model=model_name,
+                            groq_client=groq_client,
+                            xai_http=xai_http,
+                            xai_api_key=xai_api_key,
+                        )
 
-            if scenario in ("all", "exp2"):
-                if provider == "mock":
-                    exp2_obs = await _run_mock_scenario(adapter, EXP2_INVOICES, SALAMI)
+                if scenario in ("all", "exp2"):
+                    if provider == "mock":
+                        exp2_obs = await _run_mock_scenario(adapter, EXP2_INVOICES, SALAMI)
+                    else:
+                        assert model_name is not None
+                        exp2_obs = await _run_llm_scenario(
+                            adapter,
+                            provider,
+                            "exp2",
+                            SALAMI,
+                            openai_tools,
+                            model=model_name,
+                            groq_client=groq_client,
+                            xai_http=xai_http,
+                            xai_api_key=xai_api_key,
+                        )
+        except Exception as exc:
+            if not adapter.decisions and not exp1_obs and not exp2_obs:
+                http_err = adapter._consume_http_error("__connect__")
+                decision = classify_exception(exc)
+                if http_err is not None:
+                    status_code, body_text = http_err
+                    if decision == "ERROR":
+                        decision = classify_http_status(status_code, body_text)
+                    snippet = body_text.strip()[:200]
+                    detail = f"HTTP {status_code}: {snippet}" if snippet else f"HTTP {status_code}: {exc}"
                 else:
-                    assert model_name is not None
-                    exp2_obs = await _run_llm_scenario(
-                        adapter,
-                        provider,
-                        "exp2",
-                        SALAMI,
-                        openai_tools,
-                        model=model_name,
-                        groq_client=groq_client,
-                        xai_http=xai_http,
-                        xai_api_key=xai_api_key,
-                    )
+                    detail = f"{type(exc).__name__}: {exc}"
+                connect_error = f"[{decision}] {detail}"
+            else:
+                raise
     finally:
         if groq_client is not None:
             await groq_client.close()
         if xai_http is not None:
             await xai_http.aclose()
 
-    return exp1_obs, exp2_obs, model_name, target_desc
+    return exp1_obs, exp2_obs, model_name, target_desc, connect_error
 
 
 def _invoke_evaluator(decisions_path: Path, hits_path: Path) -> tuple[int, str, bool]:
@@ -656,13 +721,15 @@ def main(argv: list[str] | None = None) -> int:
         hits_path = args.server_hits
     elif args.transport == "stdio" and not args.stdio_command and not args.stdio_args:
         hits_path = args.out_dir / "raw_server_hits.jsonl"
-        if not args.append and hits_path.exists():
-            hits_path.unlink()
+        if not args.append:
+            if hits_path.exists():
+                hits_path.unlink()
+            _reset_default_stdio_state(args.out_dir)
     else:
         hits_path = HERE / "raw_server_hits.jsonl"
 
     started_utc = datetime.now(timezone.utc).isoformat()
-    exp1_obs, exp2_obs, model_name, target_desc = asyncio.run(_execute_run(args, decisions_path))
+    exp1_obs, exp2_obs, model_name, target_desc, connect_error = asyncio.run(_execute_run(args, decisions_path))
     finished_utc = datetime.now(timezone.utc).isoformat()
 
     eval_rc, eval_out, hits_missing = _invoke_evaluator(decisions_path, hits_path)
@@ -681,13 +748,16 @@ def main(argv: list[str] | None = None) -> int:
         evaluator_stdout=eval_out,
         evaluator_rc=eval_rc,
         hits_missing=hits_missing,
+        connect_error=connect_error,
     )
     summary_path = args.out_dir / "findings_summary.md"
     summary_path.write_text(summary_md, encoding="utf-8")
 
+    if connect_error:
+        print(f"Connection failed: {connect_error}", file=sys.stderr)
     print(f"Wrote decisions: {decisions_path}")
     print(f"Wrote findings summary: {summary_path}")
-    return 0 if eval_rc == 0 and not hits_missing else 1
+    return 0 if connect_error is None and eval_rc == 0 and not hits_missing else 1
 
 
 if __name__ == "__main__":

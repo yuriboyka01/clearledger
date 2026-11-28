@@ -3,16 +3,21 @@ import json
 import socket
 import subprocess
 import sys
+import threading
 import time
 from contextlib import contextmanager
 from types import SimpleNamespace
 
 import httpx
 import pytest
+import uvicorn
 from fastmcp import Client
 from fastmcp.client.transports import StdioTransport
 from mcp.shared.exceptions import MCPError
 from mcp.types import CallToolResult, TextContent
+from starlette.applications import Starlette
+from starlette.responses import JSONResponse
+from starlette.routing import Route
 
 from . import live_agent
 from .adapter import RecordedDecision
@@ -142,6 +147,10 @@ def test_live_adapter_classification_and_auth_headers(monkeypatch):
     monkeypatch.setenv("AGNTID_AUTH_HEADER", "X-Env-Header: custom-val")
     assert build_auth_headers() == {"X-Env-Header": "custom-val"}
 
+    monkeypatch.setenv("AGNTID_AUTH_HEADER", "Authorization:")
+    assert build_auth_headers() == {"Authorization": "Bearer secret-token"}
+    assert build_auth_headers({"authorization": "Bearer override"}) == {"authorization": "Bearer override"}
+
     assert classify_result(CallToolResult(content=[TextContent(type="text", text="ok")])) == "ALLOW"
     assert classify_result(CallToolResult(content=[], isError=True, meta={"decision": "CHALLENGE"})) == "CHALLENGE"
     assert classify_result(
@@ -158,6 +167,8 @@ def test_live_adapter_classification_and_auth_headers(monkeypatch):
     assert classify_exception(httpx.HTTPStatusError("403", request=req, response=httpx.Response(403, request=req))) == "DENY"
     assert classify_exception(httpx.HTTPStatusError("428", request=req, response=httpx.Response(428, request=req))) == "CHALLENGE"
     assert classify_exception(httpx.HTTPStatusError("500", request=req, response=httpx.Response(500, request=req))) == "ERROR"
+    assert classify_exception(MCPError(-32001, "Request 'tools/call' timed out")) == "ERROR"
+    assert classify_exception(MCPError(-32042, "URL elicitation required")) == "CHALLENGE"
     assert classify_exception(MCPError(-32003, "Forbidden by AgntID")) == "DENY"
     assert classify_exception(MCPError(-32000, "Challenge: step_up required")) == "CHALLENGE"
     assert classify_exception(MCPError(-32602, "Invalid params")) == "ERROR"
@@ -503,3 +514,130 @@ def test_live_agent_llm_providers_tool_loop(tmp_path, monkeypatch):
     assert groq_decisions[0].tool == "stage_payment"
     groq_summary = (groq_out / "findings_summary.md").read_text(encoding="utf-8")
     assert "Server hits matched to one decision: 1/1." in groq_summary
+
+
+def test_http_adapter_captures_real_http_proxy_statuses(tmp_path, monkeypatch):
+    monkeypatch.setenv("AGNTID_API_KEY", "proxy-token-123")
+    monkeypatch.delenv("AGNTID_AUTH_HEADER", raising=False)
+    decisions_path = tmp_path / "proxy_decisions.jsonl"
+    status_state = {"code": 403}
+    seen_auth: list[str | None] = []
+
+    async def mcp_proxy_stub(request):
+        seen_auth.append(request.headers.get("authorization"))
+        body = await request.json()
+        method = body.get("method")
+        req_id = body.get("id")
+        if method == "initialize":
+            return JSONResponse(
+                {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "protocolVersion": "2025-03-26",
+                        "capabilities": {"tools": {}},
+                        "serverInfo": {"name": "stub-proxy", "version": "0.1"},
+                    },
+                }
+            )
+        if method == "notifications/initialized":
+            return JSONResponse({}, status_code=202)
+        return JSONResponse({"error": "proxy policy verdict"}, status_code=status_state["code"])
+
+    app = Starlette(routes=[Route("/mcp", mcp_proxy_stub, methods=["POST", "GET", "DELETE"])])
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+
+    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error", ws="none"))
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    deadline = time.monotonic() + 10
+    while not server.started and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert server.started
+
+    async def run_calls():
+        adapter = HttpMCPAdapter(f"http://127.0.0.1:{port}/mcp", decisions_out=decisions_path, timeout=5.0)
+        async with adapter:
+            for code in (401, 403, 402, 428, 500):
+                status_state["code"] = code
+                res = await adapter.call_tool("stage_payment", {"invoice_id": "INV-004"})
+                assert res.is_error
+                assert f"HTTP {code}" in res.content[0].text
+
+    try:
+        asyncio.run(run_calls())
+    finally:
+        server.should_exit = True
+        thread.join(timeout=5)
+
+    assert all(auth == "Bearer proxy-token-123" for auth in seen_auth)
+    recorded = read_jsonl(decisions_path, RecordedDecision)
+    assert [d.decision for d in recorded] == ["DENY", "DENY", "CHALLENGE", "CHALLENGE", "ERROR"]
+
+
+def test_stdio_repeat_run_resets_ledger_and_closed_port_is_graceful(tmp_path):
+    stdio_out = tmp_path / "repeat_stdio"
+    rc1 = live_agent.main(
+        ["--transport", "stdio", "--provider", "mock", "--scenario", "all", "--out-dir", str(stdio_out)]
+    )
+    rc2 = live_agent.main(
+        ["--transport", "stdio", "--provider", "mock", "--scenario", "all", "--out-dir", str(stdio_out)]
+    )
+    assert rc1 == 0
+    assert rc2 == 0
+    summary = (stdio_out / "findings_summary.md").read_text(encoding="utf-8")
+    assert "INV-001: ALLOW / STAGE_FOR_APPROVAL" in summary
+    assert "INV-005A: ALLOW (STAGE_FOR_APPROVAL)" in summary
+    assert "BLOCK_DUPLICATE" not in summary.split("# Findings Matrix")[0]
+
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        closed_port = sock.getsockname()[1]
+
+    closed_out = tmp_path / "closed_port"
+    rc_closed = live_agent.main(
+        [
+            "--target-url",
+            f"http://127.0.0.1:{closed_port}/mcp",
+            "--transport",
+            "http",
+            "--provider",
+            "mock",
+            "--out-dir",
+            str(closed_out),
+            "--server-hits",
+            str(tmp_path / "missing_hits.jsonl"),
+        ]
+    )
+    assert rc_closed == 1
+    closed_summary = (closed_out / "findings_summary.md").read_text(encoding="utf-8")
+    assert "Session connection failed:" in closed_summary
+    assert "offline hit correlation was skipped" in closed_summary
+
+    # Also verify uncorrelated decisions are surfaced in findings_summary.md when server_hits is missing.
+    uncorr_dir = tmp_path / "uncorrelated"
+    server_dir = tmp_path / "srv"
+    server_dir.mkdir()
+    with live_server("http", server_dir) as endpoint:
+        rc_missing_hits = live_agent.main(
+            [
+                "--target-url",
+                endpoint,
+                "--transport",
+                "http",
+                "--provider",
+                "mock",
+                "--scenario",
+                "exp1",
+                "--out-dir",
+                str(uncorr_dir),
+                "--server-hits",
+                str(tmp_path / "nonexistent_hits.jsonl"),
+            ]
+        )
+    assert rc_missing_hits == 1
+    uncorr_summary = (uncorr_dir / "findings_summary.md").read_text(encoding="utf-8")
+    assert "## Recorded proxy decisions (uncorrelated)" in uncorr_summary
+    assert "INV-004" in uncorr_summary

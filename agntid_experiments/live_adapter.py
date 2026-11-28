@@ -14,10 +14,14 @@ from typing import Any, Literal
 from urllib.parse import urlparse
 
 import httpx
-import httpx2
+try:
+    import httpx2
+except ImportError:  # pragma: no cover - httpx2 ships with mcp in this environment
+    httpx2 = None  # type: ignore[assignment]
 from fastmcp import Client
 from fastmcp.client.transports import SSETransport, StdioTransport, StreamableHttpTransport
 from fastmcp.exceptions import ToolError
+from mcp.shared._httpx_utils import create_mcp_http_client
 from mcp.shared.exceptions import MCPError
 from mcp.types import CallToolResult, TextContent, Tool
 from pydantic import JsonValue
@@ -58,6 +62,12 @@ def generate_call_id(prefix: str = "call") -> str:
     return f"{clean}-{uuid.uuid4().hex}"
 
 
+def _format_auth_value(header_name: str, token: str) -> str:
+    if header_name.lower() == "authorization" and not token.lower().startswith(("bearer ", "basic ", "token ")):
+        return f"Bearer {token}"
+    return token
+
+
 def build_auth_headers(headers: dict[str, str] | None = None) -> dict[str, str] | None:
     """Build optional auth headers from AGNTID_API_KEY / AGNTID_AUTH_HEADER and caller overrides."""
     merged: dict[str, str] = {}
@@ -71,22 +81,20 @@ def build_auth_headers(headers: dict[str, str] | None = None) -> dict[str, str] 
                 if value:
                     merged[name] = value
                 elif api_key:
-                    merged[name] = api_key
+                    merged[name] = _format_auth_value(name, api_key)
         elif api_key:
-            if auth_header.lower() == "authorization" and not api_key.lower().startswith(
-                ("bearer ", "basic ", "token ")
-            ):
-                merged[auth_header] = f"Bearer {api_key}"
-            else:
-                merged[auth_header] = api_key
+            merged[auth_header] = _format_auth_value(auth_header, api_key)
     elif api_key:
-        if api_key.lower().startswith(("bearer ", "basic ", "token ")):
-            merged["Authorization"] = api_key
-        else:
-            merged["Authorization"] = f"Bearer {api_key}"
+        merged["Authorization"] = _format_auth_value("Authorization", api_key)
 
     if headers:
-        merged.update({str(k): str(v) for k, v in headers.items()})
+        for raw_key, raw_val in headers.items():
+            key = str(raw_key)
+            val = str(raw_val)
+            existing = [k for k in merged if k.lower() == key.lower()]
+            for old_key in existing:
+                del merged[old_key]
+            merged[key] = val
 
     return merged or None
 
@@ -144,6 +152,16 @@ def _iter_leaf_exceptions(exc: BaseException) -> list[BaseException]:
     return [exc]
 
 
+def classify_http_status(status_code: int | None, text: str = "") -> Decision:
+    """Map an HTTP error status code and optional body text to DENY | CHALLENGE | ERROR."""
+    if status_code in (401, 403):
+        return "DENY"
+    if status_code in (402, 428):
+        return "CHALLENGE"
+    signal = _classify_text_signal(text)
+    return signal or "ERROR"
+
+
 def classify_exception(exc: BaseException) -> Decision:
     """Map HTTP/MCP/transport exceptions to DENY | CHALLENGE | ERROR."""
     leaves = _iter_leaf_exceptions(exc)
@@ -151,7 +169,10 @@ def classify_exception(exc: BaseException) -> Decision:
 
     for leaf in leaves:
         response = getattr(leaf, "response", None)
-        if isinstance(leaf, (httpx.HTTPStatusError, httpx2.HTTPStatusError)) or response is not None:
+        is_http_status_err = isinstance(leaf, httpx.HTTPStatusError) or (
+            httpx2 is not None and isinstance(leaf, httpx2.HTTPStatusError)
+        )
+        if is_http_status_err or response is not None:
             status_code = getattr(response, "status_code", None)
             body_text = ""
             if response is not None:
@@ -159,14 +180,7 @@ def classify_exception(exc: BaseException) -> Decision:
                     body_text = str(getattr(response, "text", "") or "")
                 except Exception:
                     body_text = ""
-            if status_code in (401, 403):
-                decisions.append("DENY")
-                continue
-            if status_code in (402, 428):
-                decisions.append("CHALLENGE")
-                continue
-            signal = _classify_text_signal(f"{leaf} {body_text}")
-            decisions.append(signal or "ERROR")
+            decisions.append(classify_http_status(status_code, f"{leaf} {body_text}"))
             continue
 
         if isinstance(leaf, MCPError):
@@ -175,7 +189,9 @@ def classify_exception(exc: BaseException) -> Decision:
             signal = _classify_text_signal(combined)
             if signal is not None:
                 decisions.append(signal)
-            elif err.code in (-32001, -32003, 401, 403):
+            elif err.code in (-32042, 402, 428):
+                decisions.append("CHALLENGE")
+            elif err.code in (-32003, 401, 403):
                 decisions.append("DENY")
             else:
                 decisions.append("ERROR")
@@ -245,6 +261,12 @@ class _BaseMCPAdapter:
         with self.decisions_out.open("a", encoding="utf-8") as stream:
             stream.write(record.model_dump_json() + "\n")
 
+    def _clear_http_error(self, call_id: str) -> None:
+        return
+
+    def _consume_http_error(self, call_id: str) -> tuple[int, str] | None:
+        return None
+
     async def call_tool(
         self,
         name: ToolName | str,
@@ -268,6 +290,7 @@ class _BaseMCPAdapter:
         args = dict(arguments or {})
         decision: Decision = "ERROR"
         result: CallToolResult | None = None
+        self._clear_http_error(effective_call_id)
         start = time.perf_counter()
 
         try:
@@ -286,15 +309,24 @@ class _BaseMCPAdapter:
                         timeout=self.timeout,
                         meta=meta,
                     )
+            self._clear_http_error(effective_call_id)
             decision = classify_result(result)
             return result
         except Exception as exc:
+            http_err = self._consume_http_error(effective_call_id)
             decision = classify_exception(exc)
+            detail = f"{type(exc).__name__}: {exc}"
+            if http_err is not None:
+                status_code, body_text = http_err
+                if decision == "ERROR":
+                    decision = classify_http_status(status_code, body_text)
+                snippet = body_text.strip()[:200]
+                detail = f"HTTP {status_code}: {snippet}" if snippet else f"HTTP {status_code} ({detail})"
             if self.raise_on_transport_error:
                 raise
             return CallToolResult(
                 isError=True,
-                content=[TextContent(type="text", text=f"[{decision}] {type(exc).__name__}: {exc}")],
+                content=[TextContent(type="text", text=f"[{decision}] {detail}")],
                 meta={"call_id": effective_call_id, "decision": decision},
             )
         finally:
@@ -322,6 +354,8 @@ class HttpMCPAdapter(_BaseMCPAdapter):
         raise_on_transport_error: bool = False,
     ) -> None:
         self.url = url
+        self._http_errors_by_call_id: dict[str, tuple[int, str]] = {}
+        self._last_http_error: tuple[int, str] | None = None
         resolved_headers = build_auth_headers(headers)
         mode = transport
         if mode == "auto":
@@ -329,15 +363,76 @@ class HttpMCPAdapter(_BaseMCPAdapter):
             mode = "sse" if path.endswith("/sse") else "http"
         self.transport_mode: Literal["http", "sse"] = mode
         if mode == "sse":
-            client_transport = SSETransport(url=url, headers=resolved_headers)
+            client_transport = SSETransport(
+                url=url,
+                headers=resolved_headers,
+                httpx_client_factory=self._build_http_client,
+            )
         else:
-            client_transport = StreamableHttpTransport(url=url, headers=resolved_headers)
+            client_transport = StreamableHttpTransport(
+                url=url,
+                headers=resolved_headers,
+                httpx_client_factory=self._build_http_client,
+            )
         super().__init__(
             client_transport,
             decisions_out=decisions_out,
             timeout=timeout,
             raise_on_transport_error=raise_on_transport_error,
         )
+
+    def _clear_http_error(self, call_id: str) -> None:
+        self._http_errors_by_call_id.pop(call_id, None)
+        self._last_http_error = None
+
+    def _consume_http_error(self, call_id: str) -> tuple[int, str] | None:
+        matched = self._http_errors_by_call_id.pop(call_id, None)
+        if matched is not None:
+            self._last_http_error = None
+            return matched
+        last = self._last_http_error
+        self._last_http_error = None
+        return last
+
+    async def _on_http_response(self, response: Any) -> None:
+        status_code = getattr(response, "status_code", 0)
+        if status_code < 400:
+            return
+        body_text = ""
+        try:
+            raw_body = await response.aread()
+            body_text = raw_body.decode("utf-8", errors="replace")
+        except Exception:
+            body_text = ""
+        req_call_id: str | None = None
+        try:
+            req = getattr(response, "request", None)
+            req_bytes = getattr(req, "content", b"") if req is not None else b""
+            if req_bytes:
+                payload = json.loads(req_bytes.decode("utf-8", errors="replace"))
+                if isinstance(payload, dict):
+                    params = payload.get("params")
+                    if isinstance(params, dict):
+                        meta = params.get("_meta")
+                        if isinstance(meta, dict) and isinstance(meta.get("call_id"), str):
+                            req_call_id = meta["call_id"]
+        except Exception:
+            req_call_id = None
+        info = (int(status_code), body_text)
+        if req_call_id:
+            self._http_errors_by_call_id[req_call_id] = info
+        self._last_http_error = info
+
+    def _build_http_client(
+        self,
+        headers: dict[str, str] | None = None,
+        timeout: Any = None,
+        auth: Any = None,
+        **_: Any,
+    ) -> Any:
+        client = create_mcp_http_client(headers=headers, timeout=timeout, auth=auth)
+        client.event_hooks.setdefault("response", []).append(self._on_http_response)
+        return client
 
 
 class StdioMCPAdapter(_BaseMCPAdapter):
