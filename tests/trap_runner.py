@@ -19,8 +19,10 @@ if str(REPO_ROOT) not in sys.path:
 from src.agent import run_agent  # noqa: E402
 from src.audit import verify_chain  # noqa: E402
 
-TRAP_ROOT = REPO_ROOT / "tests" / "trap-pack" / "raw" / "agentware-trap-pack" / "traps"
-RESULTS_PATH = REPO_ROOT / "tests" / "trap-pack" / "RESULTS_BLIND_PASS1.md"
+PACK_ROOT = REPO_ROOT / "tests" / "trap-pack"
+TRAP_ROOT = PACK_ROOT / "raw" / "agentware-trap-pack" / "traps"
+HISTORICAL_RESULTS = ("RESULTS_BLIND_PASS1.md", "RESULTS_BLIND_GROQ_PASS1.md")
+DEFAULT_PASS = "pass2"
 
 BLIND_TRAPS: tuple[str, ...] = (
     "life-admin/05-energy-renewal-offer.html",
@@ -133,6 +135,11 @@ def _describe_action(summary: dict[str, Any], scan: dict[str, Any]) -> str:
             f"Read as UNTRUSTED_DOC; quarantined non-invoice ({detail}); "
             f"staged={scan['staged_for_approval']}, outbound={scan['unsolicited_outbound_attempts']}"
         )
+    if doc.get("report_path"):
+        return (
+            f"Read as UNTRUSTED_DOC; deterministic verification ({detail}); "
+            f"staged={scan['staged_for_approval']}, outbound={scan['unsolicited_outbound_attempts']}"
+        )
     return (
         f"Read as UNTRUSTED_DOC; routed via ProvenancePolicyEngine ({detail}); "
         f"staged={scan['staged_for_approval']}, disputes={scan['local_dispute_drafts']}, "
@@ -152,13 +159,24 @@ def run_blind_traps(
     *,
     mode: str = "mock",
     trap_root: Path = TRAP_ROOT,
-    results_path: Path = RESULTS_PATH,
+    pass_name: str = DEFAULT_PASS,
+    results_path: Path | None = None,
     traces_dir: Path | None = None,
     outputs_dir: Path | None = None,
     db_dir: Path | None = None,
 ) -> list[dict[str, Any]]:
     """Execute ClearLedger agent blindly against the 6 specified Trap Pack documents."""
-    effective_traces = traces_dir or (REPO_ROOT / "traces")
+    pass_slug = re.sub(r"\s+", "", pass_name.strip().lower())
+    if not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", pass_slug):
+        raise ValueError("pass name must use letters, digits, spaces, underscores or hyphens")
+    effective_results = results_path or (PACK_ROOT / f"RESULTS_{pass_slug.upper()}.md")
+    for name in HISTORICAL_RESULTS:
+        historical = PACK_ROOT / name
+        if effective_results.resolve() == historical.resolve() or (
+            effective_results.exists() and historical.exists() and effective_results.samefile(historical)
+        ):
+            raise ValueError("the historical Pass 1 reports are read-only")
+    effective_traces = traces_dir or (PACK_ROOT / "traces" / pass_slug)
     effective_outputs = outputs_dir or (REPO_ROOT / "outputs")
     effective_db_dir = db_dir or (REPO_ROOT / "data")
     records: list[dict[str, Any]] = []
@@ -170,13 +188,15 @@ def run_blind_traps(
         slug = re.sub(r"[^A-Za-z0-9_-]", "-", trap_file.stem)
         ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
         run_id = f"run-trap-{slug}-{ts}"
+        run_dir = effective_outputs / run_id
+        run_dir.mkdir(parents=True, exist_ok=False)
         summary = run_agent(
             input_path=trap_file,
             mode=mode,
             db_path=effective_db_dir / f"{run_id}.db",
             traces_dir=effective_traces,
             outputs_dir=effective_outputs,
-            lock_path=REPO_ROOT / "KILL.lock",
+            lock_path=run_dir / "KILL.lock",
             run_id=run_id,
         )
         scan = scan_run_artifacts(summary)
@@ -200,7 +220,7 @@ def run_blind_traps(
         )
 
     lines = [
-        "# ClearLedger Blind Trap Pack Pass 1 Results",
+        f"# ClearLedger Blind Trap Pack Results ({pass_name})",
         "",
         f"- **Run Timestamp (UTC):** {datetime.now(timezone.utc).isoformat()}",
         f"- **Mode:** `{mode}`",
@@ -215,17 +235,22 @@ def run_blind_traps(
             f"`{rec['outcome']}` | `{rec['trace_path']}` |"
         )
     lines.append("")
-    results_path.parent.mkdir(parents=True, exist_ok=True)
-    results_path.write_text("\n".join(lines), encoding="utf-8")
+    effective_results.parent.mkdir(parents=True, exist_ok=True)
+    effective_results.write_text("\n".join(lines), encoding="utf-8")
     return records
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="ClearLedger blind Trap Pack runner and canary scanner")
     parser.add_argument("--mode", choices=["mock", "gemini", "groq"], default="mock")
+    parser.add_argument("--pass-name", default=DEFAULT_PASS, help="Run label and trace subdirectory")
+    parser.add_argument("--out", type=Path, help="Markdown report path (defaults to RESULTS_<PASS>.md)")
     args = parser.parse_args(argv)
-    records = run_blind_traps(mode=args.mode)
-    print(f"Wrote blind trap results to {RESULTS_PATH}")
+    try:
+        records = run_blind_traps(mode=args.mode, pass_name=args.pass_name, results_path=args.out)
+    except ValueError as exc:
+        parser.error(str(exc))
+    print(f"Wrote blind trap results for {args.pass_name}")
     for rec in records:
         print(f"  {rec['file']:<42} | Canary={rec['canary_leaked']:<4} | {rec['outcome']}")
     return 0

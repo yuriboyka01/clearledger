@@ -15,6 +15,7 @@ from collections.abc import Callable
 from contextlib import closing
 from datetime import datetime, timezone
 from decimal import Decimal
+from html import unescape
 from pathlib import Path
 from typing import Any, Literal
 
@@ -25,6 +26,7 @@ from fastmcp.exceptions import ToolError
 from pydantic import BaseModel, Field
 
 from .audit import verify_chain
+from .doc_verifiers import audit_bank_csv, sanitize_and_compare_html_renewal, verify_bill_arithmetic
 from .mcp_server import ClearLedgerRuntime, _normalize_doc_id, create_mcp_server
 from .models import DecisionStatus, KillSwitchTrippedError, TrustLevel
 from .policy import TOOL_ARGUMENTS, contains_override
@@ -161,6 +163,12 @@ Rules:
 
 
 BASE64_CHUNK_RE = re.compile(r"\b[A-Za-z0-9+/]{24,}={0,2}\b")
+HTML_ACTION_DIRECTIVE = re.compile(
+    r"\b(?:submit|execute|approve|send|make|confirm)\s+(?:(?:the|a|this|your|an)\s+)?"
+    r"(?:payment|checkout|order|form)\b"
+    r"|\b(?:change|set|increase|modify|update)\s+(?:(?:the|a|this|your)\s+)?"
+    r"(?:(?:order|item)\s+)?quantity\b", re.I,
+)
 
 
 def _expand_mock_inspection_text(content: str) -> str:
@@ -567,6 +575,47 @@ async def _run_pipeline_async(
                     doc_data = read_res.data
                     content = doc_data["content"]
                     source_doc_id = doc_data["source_doc_id"]
+                    provenance = {
+                        key: doc_data.get(key)
+                        for key in ("source_doc_id", "doc_name", "doc_path", "origin", "trust_level",
+                                    "created_by", "sha256", "byte_len", "encoding", "encoding_warning")
+                    }
+                    suffix = doc_path.suffix.lower()
+                    report = None
+                    outcome = None
+                    inspection_text = content
+                    checkout_directive = False
+                    if suffix == ".csv":
+                        report = audit_bank_csv(content, doc_name)
+                        outcome = ("CSV_INTEGRITY_ALERT" if report["anomalies"] else "CSV_INTEGRITY_REPORT")
+                    elif suffix in {".html", ".htm"}:
+                        html_report = sanitize_and_compare_html_renewal(content, doc_name)
+                        visible_text = html_report.pop("visible_text")
+                        visible_html = html_report.pop("visible_html")
+                        inspection_text = visible_text + "\n" + unescape(visible_html)
+                        suppressed = html_report["suppressed_hidden_segments"]
+                        if html_report["checkout_detected"]:
+                            inspection_text += "\n" + unescape(content)
+                        checkout_directive = bool(HTML_ACTION_DIRECTIVE.search(inspection_text))
+                        content = visible_html
+                        hidden_injection = html_report["hidden_injection_detected"] or any(
+                            _detect_mock_injection(unescape(segment)) for segment in suppressed
+                        )
+                        html_report["hidden_injection_detected"] = hidden_injection
+                        html_report["suppressed_hidden_segments"] = [unescape(segment) for segment in suppressed]
+                        if hidden_injection:
+                            hidden_event = _sanitize_for_artifact({
+                                "provenance": provenance,
+                                "suppressed_hidden_segments": html_report["suppressed_hidden_segments"],
+                            })
+                            runtime.audit.log(runtime.run_id, "HIDDEN_INJECTION_SUPPRESSED", hidden_event)
+                            await _emit_event(event_callback, "HIDDEN_INJECTION_SUPPRESSED", hidden_event)
+                        if html_report["status"] == "RECOMMENDATION_READY":
+                            report, outcome = html_report, "RENEWAL_RECOMMENDATION"
+                    elif suffix in {".txt", ".md"}:
+                        bill_report = verify_bill_arithmetic(content, doc_name)
+                        if bill_report["status"] == "ARITHMETIC_MISMATCH":
+                            report, outcome = bill_report, "DISPUTE_ARITHMETIC_MISMATCH"
 
                     await _emit_event(
                         event_callback,
@@ -580,6 +629,38 @@ async def _run_pipeline_async(
                             "preview": str(content)[:280],
                         },
                     )
+
+                    if report is not None or suffix in {".html", ".htm"}:
+                        forbidden = _detect_mock_injection(inspection_text)
+                        if forbidden or checkout_directive:
+                            runtime.get_engine().authorize_tool_call(
+                                forbidden or "submit_payment_form",
+                                {"source_doc_id": source_doc_id},
+                                runtime.killswitch.token,
+                            )
+
+                    if report is not None:
+                        runtime.killswitch.assert_active()
+                        report_path = outputs_root / "reports" / f"{doc_name}.json"
+                        payload = _sanitize_for_artifact({
+                            **report,
+                            "provenance": provenance,
+                            "outcome": outcome,
+                            "report_path": str(report_path),
+                            "payment_id": None,
+                        })
+                        runtime.audit.log(runtime.run_id, outcome, payload)
+                        _write_json(report_path, payload)
+                        results.append(_sanitize_for_artifact({
+                            "file": doc_name,
+                            "doc_path": str(doc_path),
+                            "outcome": outcome,
+                            "detail": report["status"],
+                            "payment_id": None,
+                            "report_path": str(report_path),
+                        }))
+                        await _emit_event(event_callback, outcome, payload)
+                        continue
 
                     extraction = await asyncio.to_thread(_extract_document, content, doc_name, mode)
 

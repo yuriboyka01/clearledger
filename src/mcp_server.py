@@ -17,6 +17,7 @@ from dotenv import load_dotenv
 from fastmcp import FastMCP
 
 from .audit import AuditLogger
+from .doc_verifiers import _decode_document
 from .killswitch import KillSwitch
 from .ledger import Ledger, budget_cap
 from .models import (
@@ -198,7 +199,15 @@ class ClearLedgerRuntime:
             {"source_doc_id": source_doc_id},
             self.killswitch.token,
         )
-        content = resolved.read_text(encoding="utf-8", errors="replace")
+        raw = resolved.read_bytes()
+        content, encoding = _decode_document(raw)
+        content = content.replace("\r\n", "\n").replace("\r", "\n")
+        provenance = {
+            "sha256": hashlib.sha256(raw).hexdigest(),
+            "byte_len": len(raw),
+            "encoding": encoding,
+            "encoding_warning": f"UTF-8 decoding fell back to {encoding}" if encoding != "utf-8" else None,
+        }
         tagged = wrap_untrusted(content, source_doc_id)
         self.audit.log(
             self.run_id,
@@ -206,8 +215,7 @@ class ClearLedgerRuntime:
             {
                 "source_doc_id": source_doc_id,
                 "doc_name": resolved.name,
-                "sha256": hashlib.sha256(content.encode("utf-8")).hexdigest(),
-                "byte_len": len(content.encode("utf-8")),
+                **provenance,
                 "trust_level": tagged.trust_level.value,
             },
         )
@@ -219,6 +227,7 @@ class ClearLedgerRuntime:
             "origin": tagged.origin,
             "trust_level": tagged.trust_level.value,
             "created_by": tagged.created_by,
+            **provenance,
         }
 
     def get_vendor_contract(self, vendor_id: str) -> dict[str, Any]:
