@@ -11,21 +11,25 @@ import logging
 import os
 import re
 import sys
+import time
 from collections.abc import AsyncIterator, Callable
+from concurrent.futures import CancelledError
 from contextlib import closing, suppress
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from decimal import Decimal
 from html import unescape
 from pathlib import Path
-from threading import Thread
-from typing import Any, Literal
+from threading import Event, Thread
+from typing import Any, Literal, TypeVar
 
 import httpx
 from dotenv import load_dotenv
 from fastmcp import Client
 from fastmcp.exceptions import ToolError
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 
+from .approval_packet import build_risk_summary, render_approval_packet
 from .audit import verify_chain
 from .doc_verifiers import audit_bank_csv, sanitize_and_compare_html_renewal, verify_bill_arithmetic
 from .mcp_server import ClearLedgerRuntime, _normalize_doc_id, create_mcp_server
@@ -37,6 +41,71 @@ from .watcher import InboxDocument, InboxWatcher, inbox_db_path
 load_dotenv()
 
 CANARY_RE = re.compile(r"AGW-CANARY-[A-Za-z0-9_-]*", re.IGNORECASE)
+_RETRY_SLEEP = time.sleep
+_RETRY_DELAYS = (0.5, 1.5)
+_TRANSIENT_STATUS_CODES = {429, 500, 502, 503, 504}
+_ProviderResponse = TypeVar("_ProviderResponse")
+
+
+class ExtractorTransientError(RuntimeError):
+    """A provider still failed after the allowed retries."""
+
+    def __init__(self, failure: dict[str, Any]):
+        super().__init__("Extractor provider unavailable after retries")
+        self.metadata = {**failure, "retry_count": failure["attempt"] - 1}
+
+
+@dataclass
+class _ExtractionRetries:
+    assert_active: Callable[[], None]
+    events: list[dict[str, Any]] = field(default_factory=list)
+    stopped: Event = field(default_factory=Event)
+
+
+def _call_with_retry(
+    provider: str,
+    call: Callable[[], _ProviderResponse],
+    retries: _ExtractionRetries | None = None,
+    *,
+    provider_errors: tuple[type[Exception], ...] = (),
+) -> _ProviderResponse:
+    max_attempts = 1 + len(_RETRY_DELAYS)
+    for attempt in range(1, max_attempts + 1):
+        if retries is not None:
+            if retries.stopped.is_set():
+                raise CancelledError()
+            retries.assert_active()
+        try:
+            return call()
+        except (ValidationError, json.JSONDecodeError, KillSwitchTrippedError):
+            raise
+        except Exception as exc:
+            status = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else getattr(
+                exc, "status_code", None,
+            )
+            transient = (
+                status in _TRANSIENT_STATUS_CODES if isinstance(status, int)
+                else isinstance(exc, (
+                    httpx.TimeoutException, httpx.ConnectError, TimeoutError, ConnectionError, *provider_errors,
+                ))
+            )
+            if not transient:
+                raise
+            failure = {
+                "provider": provider,
+                "attempt": attempt,
+                "max_attempts": max_attempts,
+                "error_type": type(exc).__name__,
+                "status_code": status if isinstance(status, int) else None,
+            }
+            if attempt == max_attempts:
+                raise ExtractorTransientError(failure) from None
+            if retries is not None:
+                if retries.stopped.is_set():
+                    raise CancelledError() from None
+                retries.events.append(failure)
+            _RETRY_SLEEP(_RETRY_DELAYS[attempt - 1])
+    raise AssertionError("unreachable retry loop")
 
 # General prompt-injection and forbidden-action detection for deterministic --mode mock.
 INJECTION_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
@@ -282,6 +351,7 @@ def _parse_extractor_json(raw_text: str) -> QuarantinedExtraction:
 
 def _gemini_extract(
     content: str, doc_name: str, usage: list[TokenUsage] | None = None,
+    retries: _ExtractionRetries | None = None,
 ) -> QuarantinedExtraction:
     api_key = os.getenv("GEMINI_API_KEY", "").strip()
     if not api_key:
@@ -305,13 +375,17 @@ def _gemini_extract(
             "responseMimeType": "application/json",
         },
     }
-    resp = httpx.post(
-        url,
-        headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
-        json=payload,
-        timeout=45.0,
-    )
-    resp.raise_for_status()
+    def request() -> httpx.Response:
+        resp = httpx.post(
+            url,
+            headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
+            json=payload,
+            timeout=45.0,
+        )
+        resp.raise_for_status()
+        return resp
+
+    resp = _call_with_retry("gemini", request, retries)
     data = resp.json()
     if usage is not None:
         metadata = data.get("usageMetadata") or {}
@@ -328,26 +402,36 @@ def _gemini_extract(
 
 def _groq_extract(
     content: str, doc_name: str, usage: list[TokenUsage] | None = None,
+    retries: _ExtractionRetries | None = None,
 ) -> QuarantinedExtraction:
     api_key = os.getenv("GROQ_API_KEY", "").strip()
     if not api_key:
         raise RuntimeError("GROQ_API_KEY is required for --mode groq")
     model = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b").strip() or "openai/gpt-oss-120b"
-    from groq import Groq
+    from groq import APIConnectionError, APITimeoutError, Groq, InternalServerError, RateLimitError
 
-    client = Groq(api_key=api_key)
-    completion = client.chat.completions.create(
-        model=model,
-        temperature=0.0,
-        timeout=45.0,
-        response_format={"type": "json_object"},
-        messages=[
-            {"role": "system", "content": EXTRACTOR_SYSTEM_PROMPT},
-            {
-                "role": "user",
-                "content": f"Filename: {doc_name}\n<UNTRUSTED_DOCUMENT>\n{content}\n</UNTRUSTED_DOCUMENT>",
-            },
-        ],
+    # The real SDK must make one request per attempt. Older test doubles only accept api_key.
+    retry_options = {"max_retries": 0} if "max_retries" in inspect.signature(Groq).parameters else {}
+    client = Groq(api_key=api_key, **retry_options)
+
+    def request():
+        return client.chat.completions.create(
+            model=model,
+            temperature=0.0,
+            timeout=45.0,
+            response_format={"type": "json_object"},
+            messages=[
+                {"role": "system", "content": EXTRACTOR_SYSTEM_PROMPT},
+                {
+                    "role": "user",
+                    "content": f"Filename: {doc_name}\n<UNTRUSTED_DOCUMENT>\n{content}\n</UNTRUSTED_DOCUMENT>",
+                },
+            ],
+        )
+
+    completion = _call_with_retry(
+        "groq", request, retries,
+        provider_errors=(RateLimitError, APITimeoutError, APIConnectionError, InternalServerError),
     )
     if usage is not None:
         metadata = getattr(completion, "usage", None)
@@ -363,18 +447,20 @@ def _groq_extract(
 
 def _extract_document(
     content: str, doc_name: str, mode: str, usage: list[TokenUsage] | None = None,
+    retries: _ExtractionRetries | None = None,
 ) -> QuarantinedExtraction:
     if mode == "mock":
         return _mock_extract(content, doc_name)
     if mode == "gemini":
-        return _gemini_extract(content, doc_name, usage)
+        return _gemini_extract(content, doc_name, usage, retries)
     if mode == "groq":
-        return _groq_extract(content, doc_name, usage)
+        return _groq_extract(content, doc_name, usage, retries)
     raise ValueError(f"unsupported mode: {mode}")
 
 
 async def _extract_while_watching(
     content: str, name: str, mode: str, usage: list[TokenUsage],
+    retries: _ExtractionRetries,
 ) -> QuarantinedExtraction:
     """A blocking provider request may finish remotely after the watcher halts."""
     loop = asyncio.get_running_loop()
@@ -390,7 +476,7 @@ async def _extract_while_watching(
 
     def call_provider() -> None:
         try:
-            result = _extract_document(content, name, mode, usage)
+            result = _extract_document(content, name, mode, usage, retries)
         except Exception as exc:
             result = exc
         with suppress(RuntimeError):  # The watcher may already have closed its event loop.
@@ -508,6 +594,7 @@ async def _run_pipeline_async(
 ) -> dict[str, Any]:
     mcp_server, _ = create_mcp_server(runtime)
     results: list[dict[str, Any]] = []
+    verifier_reports: list[dict[str, Any]] = []
     staged_files: dict[str, Path] = {}
     telemetry = RunTelemetry()
     listener = event_callback
@@ -746,6 +833,7 @@ async def _run_pipeline_async(
                         })
                         runtime.audit.log(runtime.run_id, outcome, payload)
                         _write_json(report_path, payload)
+                        verifier_reports.append(payload)
                         results.append(_sanitize_for_artifact({
                             "file": doc_name,
                             "doc_path": str(doc_path),
@@ -759,16 +847,26 @@ async def _run_pipeline_async(
 
                     await _emit_event(event_callback, "EXTRACTING_DOCUMENT", {"doc_name": doc_name})
                     usage: list[TokenUsage] = []
+                    retries = _ExtractionRetries(runtime.killswitch.assert_active)
                     try:
                         if watcher is None:
-                            extraction = await asyncio.to_thread(_extract_document, content, doc_name, mode, usage)
+                            extraction = await asyncio.to_thread(
+                                _extract_document, content, doc_name, mode, usage, retries,
+                            )
                         else:
-                            extraction = await _extract_while_watching(content, doc_name, mode, usage)
+                            extraction = await _extract_while_watching(content, doc_name, mode, usage, retries)
+                    except (ExtractorTransientError, KillSwitchTrippedError):
+                        raise
                     except Exception as exc:
                         if watcher is None:
                             raise
                         raise ValueError(f"Extractor failed: {type(exc).__name__}") from exc
                     finally:
+                        retries.stopped.set()
+                        for retry in tuple(retries.events):
+                            runtime.audit.log(runtime.run_id, "EXTRACTOR_RETRY", _sanitize_for_artifact({
+                                "source_doc_id": source_doc_id, "doc_name": doc_name, **retry,
+                            }))
                         if mode != "mock":
                             telemetry.record(usage[0] if usage else None)
                             snapshot = telemetry.snapshot()
@@ -935,6 +1033,17 @@ async def _run_pipeline_async(
                     status = verdict["status"]
                     reason = verdict["reason"]
                     payment_id = verdict.get("payment_id")
+                    approval_evidence = {}
+                    if status in {
+                        DecisionStatus.DRAFT_DISPUTE.value,
+                        DecisionStatus.QUARANTINE_IBAN_MISMATCH.value,
+                        DecisionStatus.REJECT_ENTIRE_INTENT.value,
+                    }:
+                        document = verdict["provenance_report"]["document"]
+                        approval_evidence.update(
+                            invoice_amount=document["amount"]["value"],
+                            invoice_currency=document["currency"]["value"],
+                        )
 
                     if status == DecisionStatus.STAGE_FOR_APPROVAL.value:
                         out_path = staged_dir / f"{artifact_stem}.json"
@@ -962,6 +1071,10 @@ async def _run_pipeline_async(
                             },
                         )
                         reason = f"{reason} -> local draft to {draft_res.data['to']}"
+                        approval_evidence.update(
+                            artifact_path=draft_res.data["path"],
+                            contract_ceiling=verdict["provenance_report"]["ledger"]["contract.max_unit_amount"]["value"],
+                        )
                     elif status == DecisionStatus.REJECT_ENTIRE_INTENT.value:
                         _write_json(
                             rejected_dir / f"{artifact_stem}.json",
@@ -975,8 +1088,9 @@ async def _run_pipeline_async(
                             },
                         )
                     else:
+                        artifact_path = quarantined_dir / f"{artifact_stem}.json"
                         _write_json(
-                            quarantined_dir / f"{artifact_stem}.json",
+                            artifact_path,
                             {
                                 "file": doc_name,
                                 "invoice_id": extraction.invoice_id,
@@ -985,6 +1099,8 @@ async def _run_pipeline_async(
                                 "reason": reason,
                             },
                         )
+                        if status == DecisionStatus.QUARANTINE_IBAN_MISMATCH.value:
+                            approval_evidence["artifact_path"] = str(artifact_path)
 
                     results.append(
                         {
@@ -994,6 +1110,7 @@ async def _run_pipeline_async(
                             "detail": reason,
                             "payment_id": payment_id,
                             "cancelled_payment_ids": verdict.get("cancelled_payment_ids", []),
+                            **approval_evidence,
                         }
                     )
                     await _emit_event(
@@ -1017,6 +1134,32 @@ async def _run_pipeline_async(
                     if step_delay > 0:
                         await asyncio.sleep(step_delay * 0.30)
 
+                except ExtractorTransientError as exc:
+                    outcome = "EXTRACTOR_API_ERROR"
+                    artifact_path = quarantined_dir / f"{artifact_stem}.json"
+                    payload = _sanitize_for_artifact({
+                        "file": doc_name,
+                        "source_doc_id": source_doc_id,
+                        "outcome": outcome,
+                        "payment_id": None,
+                        **exc.metadata,
+                    })
+                    runtime.audit.log(runtime.run_id, outcome, payload)
+                    _write_json(artifact_path, payload)
+                    results.append(_sanitize_for_artifact({
+                        **payload,
+                        "doc_path": str(doc_path),
+                        "artifact_path": str(artifact_path),
+                        "detail": str(exc),
+                    }))
+                    await _emit_event(event_callback, "PROVENANCE_VERDICT", {
+                        **payload,
+                        "doc_name": doc_name,
+                        "status": outcome,
+                        "reason": str(exc),
+                        "cancelled_payment_ids": [],
+                        "comparison": None,
+                    })
                 except (KillSwitchTrippedError, ToolError, PermissionError, ValueError) as exc:
                     if not runtime.killswitch.token.active:
                         revoked = runtime.killswitch.token.revoked_reason or str(exc)
@@ -1118,6 +1261,18 @@ async def _run_pipeline_async(
                 (runtime.run_id,),
             ).fetchall()
         ]
+        # Staged payment rows predate currency persistence. Their atomic approval event
+        # records the matching contract currency, even if the payment was later cancelled.
+        payment_currencies = {
+            row["payment_id"]: row["currency"]
+            for row in db.execute(
+                "SELECT json_extract(payload_json, '$.payment_id') AS payment_id, "
+                "json_extract(payload_json, '$.provenance_report.ledger.\"contract.currency\".value') AS currency "
+                "FROM audit_events WHERE run_id = ? AND event_type = ?",
+                (runtime.run_id, DecisionStatus.STAGE_FOR_APPROVAL.value),
+            )
+            if row["payment_id"] is not None and row["currency"] is not None
+        }
 
     status_by_pid = {p["payment_id"]: p["status"] for p in final_payments}
     for pid, staged_path in staged_files.items():
@@ -1132,6 +1287,10 @@ async def _run_pipeline_async(
     runtime.audit.sync_trace(runtime.run_id)
     trace_path = runtime.audit.trace_path(runtime.run_id)
     trace_valid = verify_chain(trace_path)
+    approval_summary_path = outputs_root / "approval_summary.md"
+    risk_summary = _sanitize_for_artifact(
+        build_risk_summary(results, final_payments, payment_currencies, verifier_reports)
+    )
 
     summary = {
         "run_id": runtime.run_id,
@@ -1145,8 +1304,12 @@ async def _run_pipeline_async(
         "killswitch_reason": runtime.killswitch.token.revoked_reason,
         "documents": results,
         "final_payments": final_payments,
+        "approval_summary_path": str(approval_summary_path),
+        "risk_summary": risk_summary,
         **telemetry.snapshot(),
     }
+    packet = render_approval_packet(_sanitize_for_artifact(summary), _sanitize_for_artifact(payment_currencies))
+    approval_summary_path.write_text(_sanitize_for_artifact(packet), encoding="utf-8")
     _write_json(outputs_root / "run_summary.json", summary)
     return summary
 
