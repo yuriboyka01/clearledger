@@ -1479,6 +1479,8 @@ def create_app(
                 "trust_level": "SYSTEM_POLICY",
             },
         )
+        # Measure kill latency at the point revocation, SQLite cancellation, task cancel, and SSE broadcast complete.
+        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         if run.task is not None and not run.task.done():
             try:
                 await asyncio.wait_for(asyncio.shield(run.task), timeout=0.1)
@@ -1507,7 +1509,6 @@ def create_app(
 
         trace_path = run.runtime.audit.trace_path(run_id)
         trace_valid = AuditLogger.verify_chain(trace_path)
-        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         return {
             "run_id": run_id,
             "status": DecisionStatus.KILL_SWITCH_TRIPPED.value,

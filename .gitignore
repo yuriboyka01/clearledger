@@ -10,4 +10,5 @@ outputs/
 KILL.lock
 /inbox/
 /traces/
+/tests/trap-pack/raw/
 .clearledger-inbox.sqlite3*
