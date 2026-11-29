@@ -1,0 +1,2 @@
+# Preserve exact canonical UTF-8 LF bytes in hash-chained audit traces across all OS checkouts.
+*.jsonl -text
