@@ -44,7 +44,7 @@ def test_dashboard_html_and_groq_default_model(monkeypatch):
         assert "/kill/" in html
         assert "/state/" in html
         assert "Kill Switch" in html
-        assert "AUDIT CHAIN VALID" in html
+        assert "Audit verification" in html
         assert "openai/gpt-oss-120b" not in html  # UI stays clean; check model fallback below
         assert 'value="mock"' in html
         assert 'value="groq"' in html
