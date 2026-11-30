@@ -116,6 +116,6 @@ These are the expected **mock** outcomes with a fresh batch database and the def
 
 ## Demo video
 
-[Demo Video — Pending Final Recording]
+[Watch the ClearLedger unattended demo & Kill Switch walkthrough (1:42)](https://youtu.be/B_-ya7r1LVM)
 
 [Agent and tool contract](AGENT.md) · [Safety and Kill Switch specification](SAFETY.md)
